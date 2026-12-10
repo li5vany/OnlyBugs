@@ -206,13 +206,20 @@ export async function loadExisting(db: D1Database, uids: string[]): Promise<Map<
 }
 
 const UPSERT_SQL = (() => {
-  const cols = [...ITEM_COLUMNS, "first_seen_at", "last_seen_at"];
+  const cols = [...ITEM_COLUMNS, "first_seen_at", "last_seen_at", "critical_at"];
   const ph = ITEM_COLUMNS.map((_, i) => `?${i + 1}`);
   const nowPh = `?${ITEM_COLUMNS.length + 1}`;
+  const tierPh = `?${ITEM_COLUMNS.indexOf("tier") + 1}`;
+  // critical_at (migration 0003, used by the daily digest): the first time the item was critical in
+  // OnlyBugs. Set on insert when the item arrives as critical, or on the update that escalates it;
+  // never overwritten afterwards, so every item lands in exactly one digest window. A row that is already
+  // critical with critical_at NULL (written by a pre-0003 Worker during the deploy gap) keeps the date the
+  // digest query already gave it (first_seen_at), so it is not moved into a later window and re-sent.
   const updates = ITEM_COLUMNS.filter((c) => c !== "uid")
     .map((c) => `${c} = excluded.${c}`)
-    .concat(["last_seen_at = excluded.last_seen_at"]);
-  return `INSERT INTO items (${cols.join(", ")}) VALUES (${ph.join(", ")}, ${nowPh}, ${nowPh})
+    .concat(["last_seen_at = excluded.last_seen_at", "critical_at = COALESCE(items.critical_at, CASE WHEN items.tier = 'critical' THEN items.first_seen_at END, excluded.critical_at)"]);
+  return `INSERT INTO items (${cols.join(", ")})
+          VALUES (${ph.join(", ")}, ${nowPh}, ${nowPh}, CASE WHEN ${tierPh} = 'critical' THEN ${nowPh} END)
           ON CONFLICT(uid) DO UPDATE SET ${updates.join(", ")}`;
 })();
 

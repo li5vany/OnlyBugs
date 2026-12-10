@@ -27,7 +27,7 @@ flowchart LR
     P3 --> P4[classify<br/>tier, flags, category,<br/>tech, vendor, CWE class]
     P4 --> P5[dedupe + merge<br/>one row per CVE]
     P5 --> P6[(D1)]
-    P5 --> P7["notify() hook<br/>(no-op in v1)"]
+    P5 --> P7["notify() hook<br/>(Slack)"]
     P6 --> P8[EPSS enrichment]
     P6 --> P9[retention prune]
   end
@@ -48,6 +48,7 @@ flowchart LR
 ```
 migrations/0001_init.sql      D1 schema: sources, items, item_tags, items_fts (FTS5), meta
 migrations/0002_perf.sql      partial indexes for bounded EPSS candidate selection
+migrations/0003_digest.sql    items.critical_at (first time an item was critical) for the daily digest
 src/shared/                   code shared by Worker and Pages Functions
   types.ts                    domain types (tiers, categories, RawItem, Item, SourceDef)
   sources.ts                  the source registry (adding a source = one entry)
@@ -58,13 +59,14 @@ src/shared/                   code shared by Worker and Pages Functions
   query.ts                    query-string -> parameterized SQL (filters, sort, FTS)
   api.ts                      JSON/caching helpers for Pages Functions
 src/worker/                   ingestion Worker
-  index.ts                    scheduled() entry
+  index.ts                    scheduled() entry: dispatches on cron (ingestion / daily digest)
   pipeline.ts                 rotation, budgets, merge, upsert, EPSS, prune
   fetcher.ts                  conditional fetch, capped streaming reads, change hash
   feed.ts                     string-based RSS 2.0 / RSS 1.0 / Atom parser
   adapters/                   rss, kev, nvd, ghsa, misc (Red Hat, ransomware.live)
   store.ts                    D1 statements (batched)
-  notify.ts                   notification hook (no-op, email-ready boundary)
+  notify.ts                   notification hook (Slack)
+  digest.ts                   daily email digest of critical items (Brevo), once per day
 worker/wrangler.toml          Worker config (cron, vars, D1 binding)
 wrangler.toml                 Pages config (pages_build_output_dir, D1 binding)
 functions/api/*.ts            Pages Functions: /api/items, /api/facets, /api/sources, /api/item/:id, /api/stats, /api/meta
@@ -352,13 +354,100 @@ Without the secret, nothing is sent. Optional vars (`worker/wrangler.toml` `[var
 
 A Slack failure is logged and never fails ingestion.
 
+## Daily email digest
+
+Once a day at **16:00 UTC (12:00 AST)** the Worker emails the critical vulnerabilities of the last 24 hours to
+`DIGEST_TO`, through Brevo's transactional email API (free plan: 300 emails/day). If there are none, nothing
+is sent.
+
+**What is included:** items with tier `critical` whose `critical_at` falls in the 24 h window
+`[previous day 16:00Z, today 16:00Z)`. `critical_at` (migration `0003_digest.sql`) is the first time the item
+was critical *in OnlyBugs*: its `first_seen_at` if it arrived as critical, or the time of the ingestion run
+that escalated it. It is OnlyBugs' own clock and never changes once set, and the daily windows tile exactly,
+so every item appears in exactly one digest: none is missed because a feed published it late
+(`published_at`) and none repeats because a feed edited it (`updated_at`). Items that are no longer critical
+at send time are left out. Exploited items come first, then by CVSS descending; the email lists up to 50 and
+adds an "… and K more" link to `SITE_URL/?tier=critical`.
+
+### Setup (Brevo free plan)
+
+1. Create a free account at brevo.com.
+2. **Senders, Domains & Dedicated IPs → Senders → Add a sender** with the `DIGEST_FROM` address
+   (`lisvany.alonso@ntsprint.com`) and confirm the verification email Brevo sends to it.
+3. **SMTP & API → API Keys → Generate a new API key**, then store it as a Worker secret (it is never logged):
+
+   ```bash
+   npx wrangler secret put BREVO_API_KEY -c worker/wrangler.toml
+   ```
+
+Without the secret the digest cron logs `digest.skip` and does nothing (the day is not marked as done).
+Vars in `worker/wrangler.toml` `[vars]`:
+
+- `DIGEST_TO`: recipients, comma-separated (`g1-team7@ntsprint.com`).
+- `DIGEST_FROM` / `DIGEST_FROM_NAME`: verified Brevo sender and display name.
+- `SITE_URL`: used for the links in the email.
+
+The schedule is the `"0 16 * * *"` entry in `[triggers] crons`. That trigger runs **only** the digest; the
+`"*/10 * * * *"` trigger runs ingestion as before.
+
+### At most one email per day
+
+Before sending, the run claims the key `digest:YYYY-MM-DD` (UTC date of the run, which at 16:00Z is also the
+AST date) in the `meta` table with a single `INSERT … ON CONFLICT DO NOTHING`; only the invocation whose
+insert created the row may send, so duplicate or concurrent cron invocations cannot send twice. The row then
+records the outcome as JSON:
+
+| status | meaning |
+| --- | --- |
+| `empty` | no critical items in the window; nothing sent |
+| `sent` | Brevo accepted the email (`count` = items) |
+| `failed` | Brevo rejected the request with a 4xx (`http`), so nothing was sent |
+| `failed-unknown` | Brevo answered 5xx (`http`), or a timeout (15 s) or network error: the email may or may not have gone out |
+| `sending` | claimed, outcome not recorded (the run died mid-way) |
+
+The claim is **never released** and nothing retries automatically, so no failure can lead to a second email.
+A failed day is skipped (errors are logged as `digest.failed` / `digest.failed_unknown`, without the API
+key); the next day's digest covers only its own window, and the items remain on the site. Check a day with:
+
+```bash
+npx wrangler d1 execute onlybugs --remote -c worker/wrangler.toml --command "SELECT k, v FROM meta WHERE k LIKE 'digest:%' ORDER BY k DESC LIMIT 7"
+```
+
+### Testing the digest locally
+
+There is no HTTP endpoint for the digest. Trigger it through the local scheduled-event route of
+`wrangler dev --test-scheduled` (this only exists in local dev):
+
+```bash
+npm run db:migrate:local
+npm run dev:worker
+curl "http://127.0.0.1:8787/__scheduled?cron=0+16+*+*+*"
+```
+
+With no `BREVO_API_KEY` in `.dev.vars` it only logs `digest.skip`, which is the safe default.
+
+**Careful with a real key.** Local dev uses the local D1 in `.wrangler/state`, so its once-per-day claim is
+separate from production's and does **not** protect the team list. A local run with a real `BREVO_API_KEY`
+sends to `DIGEST_TO`, which defaults to the team address from `worker/wrangler.toml`; that would be a second
+email to the team that day. Before putting a key in `.dev.vars`, override the recipient there too
+(`DIGEST_TO=you@example.com`, as in `.dev.vars.example`). A second trigger on the same UTC day logs
+`digest.already_done`. To repeat it locally, delete the local claim:
+`npx wrangler d1 execute onlybugs --local --persist-to .wrangler/state -c worker/wrangler.toml --command "DELETE FROM meta WHERE k LIKE 'digest:%'"`.
+
+### Deliverability
+
+The email is sent from an `ntsprint.com` address through Brevo's servers. If it lands in spam, ask IT to
+authenticate the domain in Brevo (**Senders, Domains & Dedicated IPs → Domains → Add a domain**) by adding
+the DKIM and SPF (and optionally DMARC) DNS records Brevo shows for `ntsprint.com`.
+
 ## Future: email notifications
 
 Not built in v1, but the seams are in place:
 
 - `src/worker/notify.ts` exposes `notify(env, { created, escalated })`, called once per run after the upsert
   with **new** critical/exploited items and existing items that **escalated** (became exploited / critical).
-  It is a logged no-op today and is isolated so failures never affect ingestion.
+  It posts to Slack today and is isolated so failures never affect ingestion. (The team-wide daily digest
+  above is separate: `src/worker/digest.ts`.)
 - Planned tables (migration `0002_subscriptions.sql`):
   - `subscriptions(id, email, filter_json, min_tier, mode 'instant'|'daily', confirmed_at, unsub_token, created_at, last_sent_at)` where `filter_json` uses exactly the `/api/items` query parameters, so the same `parseFilters()` / `buildWhere()` code evaluates them;
   - `notifications(subscription_id, item_id, sent_at, PRIMARY KEY(subscription_id, item_id))` for idempotency.

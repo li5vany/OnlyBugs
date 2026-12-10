@@ -3,15 +3,8 @@
 // Called once per ingestion run, after the upsert, with the items that are
 // *new* and high-priority, plus existing items that *escalated* (e.g. became
 // exploited / KEV). Implemented: Slack (Incoming Webhook, one POST per run, only
-// critical items). Future work: email, which plugs in here:
-//
-//   1. load matching rows from a `subscriptions` table (email, filter JSON
-//      using the same query params as /api/items, min tier, digest|instant,
-//      confirmed_at, unsubscribe token),
-//   2. match items against each subscription's filter in memory,
-//   3. enqueue messages (Cloudflare Queues -> consumer Worker sending through
-//      an email provider or Cloudflare Email Routing), recording delivery in a
-//      `notifications` table for idempotency.
+// critical items). Email is not sent from here: the daily email digest is a
+// separate cron (src/worker/digest.ts) that reads critical items from D1.
 //
 // Keeping it as a single function boundary means ingestion never blocks on
 // delivery, and failures here must never fail the run.

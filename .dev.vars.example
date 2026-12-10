@@ -4,3 +4,8 @@
 NVD_API_KEY=
 # Optional: fine-grained token with no scopes; raises GitHub API limit (60 -> 5000 requests / h).
 GITHUB_TOKEN=
+# Optional: Brevo API key for the daily email digest. Leave empty locally unless you mean to send real email.
+BREVO_API_KEY=
+# Required whenever BREVO_API_KEY is set locally: overrides DIGEST_TO from worker/wrangler.toml so a local
+# test never emails the team list (that would be a second digest that day).
+DIGEST_TO=you@example.com
