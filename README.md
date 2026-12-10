@@ -66,7 +66,7 @@ src/worker/                   ingestion Worker
   adapters/                   rss, kev, nvd, ghsa, misc (Red Hat, ransomware.live)
   store.ts                    D1 statements (batched)
   notify.ts                   notification hook (Slack)
-  digest.ts                   daily email digest of critical items (Brevo), once per day
+  digest.ts                   daily email digest of critical items (Resend), once per day
 worker/wrangler.toml          Worker config (cron, vars, D1 binding)
 wrangler.toml                 Pages config (pages_build_output_dir, D1 binding)
 functions/api/*.ts            Pages Functions: /api/items, /api/facets, /api/sources, /api/item/:id, /api/stats, /api/meta
@@ -357,7 +357,7 @@ A Slack failure is logged and never fails ingestion.
 ## Daily email digest
 
 Once a day at **16:00 UTC (12:00 AST)** the Worker emails the critical vulnerabilities of the last 24 hours to
-`DIGEST_TO`, through Brevo's transactional email API (free plan: 300 emails/day). If there are none, nothing
+`DIGEST_TO`, through the Resend email API (free plan: 3,000 emails/month, 100/day). If there are none, nothing
 is sent.
 
 **What is included:** items with tier `critical` whose `critical_at` falls in the 24 h window
@@ -369,22 +369,27 @@ so every item appears in exactly one digest: none is missed because a feed publi
 at send time are left out. Exploited items come first, then by CVSS descending; the email lists up to 50 and
 adds an "… and K more" link to `SITE_URL/?tier=critical`.
 
-### Setup (Brevo free plan)
+### Setup (Resend free plan)
 
-1. Create a free account at brevo.com.
-2. **Senders, Domains & Dedicated IPs → Senders → Add a sender** with the `DIGEST_FROM` address
-   (`lisvany.alonso@ntsprint.com`) and confirm the verification email Brevo sends to it.
-3. **SMTP & API → API Keys → Generate a new API key**, then store it as a Worker secret (it is never logged):
+1. Sign up at https://resend.com with `g1-team7@ntsprint.com` and confirm the email from that inbox.
+2. **API Keys → Create API Key** with **Sending access**, then store it as a Worker secret (it is never logged):
 
    ```bash
-   npx wrangler secret put BREVO_API_KEY -c worker/wrangler.toml
+   npx wrangler secret put RESEND_API_KEY -c worker/wrangler.toml
    ```
+
+Free plan: 3,000 emails/month and 100/day.
+
+**Limitation:** without a verified domain, Resend only lets you send from `onboarding@resend.dev` and only
+to the account's own address (`g1-team7@ntsprint.com`), which is why those are the defaults. To send to
+other recipients or from an `@ntsprint.com` address, IT must verify the domain in Resend (**Domains → Add
+Domain**, then add the DNS records Resend shows), after which `DIGEST_FROM` / `DIGEST_TO` can be changed.
 
 Without the secret the digest cron logs `digest.skip` and does nothing (the day is not marked as done).
 Vars in `worker/wrangler.toml` `[vars]`:
 
 - `DIGEST_TO`: recipients, comma-separated (`g1-team7@ntsprint.com`).
-- `DIGEST_FROM` / `DIGEST_FROM_NAME`: verified Brevo sender and display name.
+- `DIGEST_FROM` / `DIGEST_FROM_NAME`: sender address (default `onboarding@resend.dev`) and display name (default `OnlyBugs`).
 - `SITE_URL`: used for the links in the email.
 
 The schedule is the `"0 16 * * *"` entry in `[triggers] crons`. That trigger runs **only** the digest; the
@@ -400,9 +405,9 @@ records the outcome as JSON:
 | status | meaning |
 | --- | --- |
 | `empty` | no critical items in the window; nothing sent |
-| `sent` | Brevo accepted the email (`count` = items) |
-| `failed` | Brevo rejected the request with a 4xx (`http`), so nothing was sent |
-| `failed-unknown` | Brevo answered 5xx (`http`), or a timeout (15 s) or network error: the email may or may not have gone out |
+| `sent` | Resend accepted the email (its `id` is stored) (`count` = items) |
+| `failed` | Resend rejected the request with a 4xx (`http`), so nothing was sent |
+| `failed-unknown` | Resend answered 5xx (`http`), or a timeout (15 s) or network error: the email may or may not have gone out |
 | `sending` | claimed, outcome not recorded (the run died mid-way) |
 
 The claim is **never released** and nothing retries automatically, so no failure can lead to a second email.
@@ -424,10 +429,10 @@ npm run dev:worker
 curl "http://127.0.0.1:8787/__scheduled?cron=0+16+*+*+*"
 ```
 
-With no `BREVO_API_KEY` in `.dev.vars` it only logs `digest.skip`, which is the safe default.
+With no `RESEND_API_KEY` in `.dev.vars` it only logs `digest.skip`, which is the safe default.
 
 **Careful with a real key.** Local dev uses the local D1 in `.wrangler/state`, so its once-per-day claim is
-separate from production's and does **not** protect the team list. A local run with a real `BREVO_API_KEY`
+separate from production's and does **not** protect the team list. A local run with a real `RESEND_API_KEY`
 sends to `DIGEST_TO`, which defaults to the team address from `worker/wrangler.toml`; that would be a second
 email to the team that day. Before putting a key in `.dev.vars`, override the recipient there too
 (`DIGEST_TO=you@example.com`, as in `.dev.vars.example`). A second trigger on the same UTC day logs
@@ -436,9 +441,9 @@ email to the team that day. Before putting a key in `.dev.vars`, override the re
 
 ### Deliverability
 
-The email is sent from an `ntsprint.com` address through Brevo's servers. If it lands in spam, ask IT to
-authenticate the domain in Brevo (**Senders, Domains & Dedicated IPs → Domains → Add a domain**) by adding
-the DKIM and SPF (and optionally DMARC) DNS records Brevo shows for `ntsprint.com`.
+Until the domain is verified in Resend, the email comes from `onboarding@resend.dev` and may land in spam. To
+send from `ntsprint.com` with proper authentication, verify the domain in Resend (DNS records, including
+DKIM and SPF, shown there).
 
 ## Future: email notifications
 

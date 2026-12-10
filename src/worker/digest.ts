@@ -1,4 +1,4 @@
-// Daily email digest of critical vulnerabilities, sent through Brevo's transactional email API.
+// Daily email digest of critical vulnerabilities, sent through Resend's email API.
 //
 // Triggered only by the DIGEST_CRON trigger (see src/worker/index.ts and worker/wrangler.toml).
 //
@@ -11,7 +11,7 @@
 // Once per day: the date key `digest:YYYY-MM-DD` (UTC date; at 16:00Z that is also the AST date) is
 // claimed in `meta` with a single INSERT .. ON CONFLICT DO NOTHING *before* sending; only the invocation
 // whose insert changed a row may send. The claim is never released: a failed day is recorded as
-// `failed` (Brevo answered 4xx, so nothing was sent) or `failed-unknown` (5xx, timeout or network error:
+// `failed` (Resend answered 4xx, so nothing was sent) or `failed-unknown` (5xx, timeout or network error:
 // the email may have gone out) and logged loudly, but never retried automatically. The ingestion
 // cron never calls this module.
 
@@ -20,13 +20,14 @@ import { TIER_RANK } from "../shared/types";
 import type { Env } from "./env";
 
 export const DIGEST_CRON = "0 16 * * *";
-export const BREVO_URL = "https://api.brevo.com/v3/smtp/email";
-export const BREVO_TIMEOUT_MS = 15_000;
+export const RESEND_URL = "https://api.resend.com/emails";
+export const RESEND_TIMEOUT_MS = 15_000;
 export const DIGEST_MAX_ITEMS = 50;
 /** Hour (UTC) at which each digest window ends: 16:00Z = 12:00 AST. */
 const WINDOW_END_HOUR_UTC = 16;
 const DEFAULT_SITE_URL = "https://onlybugs-d5g.pages.dev";
 const DEFAULT_FROM_NAME = "OnlyBugs";
+const DEFAULT_FROM = "onboarding@resend.dev";
 const MAX_TITLE = 200;
 
 export type DigestStatus =
@@ -266,31 +267,45 @@ export function parseRecipients(v: string | undefined): string[] {
   return out;
 }
 
-// ---------------------------------------------------------------- Brevo
+// ---------------------------------------------------------------- Resend
+
+/** Display name for the From header: no angle brackets, quotes or line breaks (header injection). */
+export function sanitizeFromName(name: string | undefined): string {
+  return (name ?? "").replace(/[<>"\r\n]/g, "").replace(/\s+/g, " ").trim() || DEFAULT_FROM_NAME;
+}
 
 type SendOutcome =
-  | { ok: true }
+  | { ok: true; id?: string }
   | { ok: false; definite: true; httpStatus: number; detail: string }
   | { ok: false; definite: false; reason: "timeout" | "network" | "http-5xx"; httpStatus?: number; detail?: string };
 
-async function sendBrevo(apiKey: string, payload: unknown): Promise<SendOutcome> {
+async function sendResend(apiKey: string, payload: unknown): Promise<SendOutcome> {
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), BREVO_TIMEOUT_MS);
+  const timer = setTimeout(() => ac.abort(), RESEND_TIMEOUT_MS);
   try {
-    const res = await fetch(BREVO_URL, {
+    const res = await fetch(RESEND_URL, {
       method: "POST",
-      headers: { "api-key": apiKey, "content-type": "application/json", accept: "application/json" },
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(payload),
       signal: ac.signal,
     });
-    if (res.ok) return { ok: true };
+    if (res.ok) {
+      let id: string | undefined;
+      try {
+        const j = (await res.json()) as { id?: unknown };
+        if (typeof j?.id === "string") id = j.id;
+      } catch {
+        /* accepted but body unreadable: still sent */
+      }
+      return { ok: true, id };
+    }
     let detail = "";
     try {
       detail = (await res.text()).slice(0, 300).split(apiKey).join("[redacted]");
     } catch {
       /* body unreadable: status is enough */
     }
-    // Only a 4xx is a definite rejection. A 5xx may come back after Brevo already accepted the message.
+    // Only a 4xx is a definite rejection. A 5xx may come back after Resend already accepted the message.
     if (res.status >= 400 && res.status < 500) return { ok: false, definite: true, httpStatus: res.status, detail };
     return { ok: false, definite: false, reason: "http-5xx", httpStatus: res.status, detail };
   } catch {
@@ -323,13 +338,13 @@ async function claim(db: D1Database, key: string, v: Record<string, unknown>): P
 }
 
 export async function runDigest(env: Env, scheduled: number | Date = Date.now()): Promise<DigestResult> {
-  const apiKey = env.BREVO_API_KEY?.trim();
+  const apiKey = env.RESEND_API_KEY?.trim();
   if (!apiKey) {
-    log("log", { event: "digest.skip", reason: "BREVO_API_KEY not set" });
+    log("log", { event: "digest.skip", reason: "RESEND_API_KEY not set" });
     return { status: "skipped-no-key" };
   }
   const to = parseRecipients(env.DIGEST_TO);
-  const from = parseRecipients(env.DIGEST_FROM)[0];
+  const from = parseRecipients(env.DIGEST_FROM ?? DEFAULT_FROM)[0];
   if (!to.length || !from) {
     log("warn", { event: "digest.skip", reason: "DIGEST_TO / DIGEST_FROM missing or invalid" });
     return { status: "skipped-config" };
@@ -363,22 +378,22 @@ export async function runDigest(env: Env, scheduled: number | Date = Date.now())
   }
 
   const email = renderDigest(items, total, w, env);
-  const out = await sendBrevo(apiKey, {
-    sender: { email: from, name: env.DIGEST_FROM_NAME?.trim() || DEFAULT_FROM_NAME },
-    to: to.map((email) => ({ email })),
+  const out = await sendResend(apiKey, {
+    from: `${sanitizeFromName(env.DIGEST_FROM_NAME)} <${from}>`,
+    to,
     subject: email.subject,
-    htmlContent: email.html,
-    textContent: email.text,
+    html: email.html,
+    text: email.text,
   });
   const done = new Date().toISOString();
 
   if (out.ok) {
-    await setStatus(db, key, { status: "sent", count: total, at: done });
+    await setStatus(db, key, { status: "sent", count: total, ...(out.id ? { id: out.id } : {}), at: done });
     log("log", { event: "digest.sent", key, count: total, recipients: to.length });
     return { status: "sent", date: w.date, count: total };
   }
   if (out.definite) {
-    // Brevo rejected the request (4xx), so nothing was sent. The claim is kept on purpose so that no automatic
+    // Resend rejected the request (4xx), so nothing was sent. The claim is kept on purpose so that no automatic
     // re-send can ever happen; the day is skipped (see README "Daily email digest").
     await setStatus(db, key, { status: "failed", count: total, http: out.httpStatus, at: done });
     log("error", { event: "digest.failed", key, count: total, httpStatus: out.httpStatus, detail: out.detail });

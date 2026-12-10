@@ -1,10 +1,10 @@
-// Daily email digest: claim-before-send (once per day), Brevo failure semantics, rendering/escaping and
+// Daily email digest: claim-before-send (once per day), Resend failure semantics, rendering/escaping and
 // cron dispatch. D1 is faked in memory; an extra block re-runs the key paths against real SQLite
 // (node:sqlite, when the Node version has it) to check the actual SQL.
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClassifiedItem } from "../src/shared/classify";
-import { BREVO_TIMEOUT_MS, BREVO_URL, digestWindow, loadDigestItems, renderDigest, runDigest, type DigestItem } from "../src/worker/digest";
+import { RESEND_TIMEOUT_MS, RESEND_URL, digestWindow, loadDigestItems, renderDigest, runDigest, type DigestItem } from "../src/worker/digest";
 import type { Env } from "../src/worker/env";
 import worker from "../src/worker/index";
 import { runIngestion } from "../src/worker/pipeline";
@@ -111,9 +111,9 @@ const status = (meta: Map<string, string>, k = DAY_KEY) => (meta.has(k) ? JSON.p
 function env(db: D1Database, o: Partial<Env> = {}): Env {
   return {
     DB: db,
-    BREVO_API_KEY: KEY,
+    RESEND_API_KEY: KEY,
     DIGEST_TO: "g1-team7@ntsprint.com",
-    DIGEST_FROM: "lisvany.alonso@ntsprint.com",
+    DIGEST_FROM: "onboarding@resend.dev",
     DIGEST_FROM_NAME: "OnlyBugs",
     SITE_URL: "https://site.example/",
     ...o,
@@ -121,7 +121,7 @@ function env(db: D1Database, o: Partial<Env> = {}): Env {
 }
 
 type FetchImpl = (u: string, i?: RequestInit) => Promise<Response>;
-function mockFetch(impl: FetchImpl = async () => new Response('{"messageId":"<m@x>"}', { status: 201 })) {
+function mockFetch(impl: FetchImpl = async () => new Response('{"id":"re_123"}', { status: 200 })) {
   const f = vi.fn(impl);
   vi.stubGlobal("fetch", f);
   return f;
@@ -154,11 +154,11 @@ describe("digest window", () => {
 });
 
 describe("runDigest", () => {
-  it("without BREVO_API_KEY: no claim, no query, no send", async () => {
+  it("without RESEND_API_KEY: no claim, no query, no send", async () => {
     const f = mockFetch();
     for (const k of [undefined, "", "   "]) {
       const { db, meta, sqls } = fakeD1([row()]);
-      const r = await runDigest(env(db, { BREVO_API_KEY: k }), SCHED);
+      const r = await runDigest(env(db, { RESEND_API_KEY: k }), SCHED);
       expect(r.status).toBe("skipped-no-key");
       expect(sqls).toEqual([]);
       expect(meta.size).toBe(0);
@@ -191,25 +191,32 @@ describe("runDigest", () => {
     expect(f).not.toHaveBeenCalled();
   });
 
-  it("sends once with the Brevo payload, then records sent", async () => {
+  it("sends once with the Resend payload, then records sent", async () => {
     const f = mockFetch();
     const { db, meta } = fakeD1([row(), row({ uid: "CVE-2026-0002", title: "Second", critical_at: null, first_seen_at: "2026-12-10T01:00:00.000Z" })]);
     const r = await runDigest(env(db, { DIGEST_TO: "a@x.com, b@y.org ,a@x.com" }), SCHED);
     expect(r).toMatchObject({ status: "sent", count: 2, date: "2026-12-10" });
     expect(f).toHaveBeenCalledTimes(1);
     const [url, init] = f.mock.calls[0];
-    expect(url).toBe(BREVO_URL);
+    expect(url).toBe(RESEND_URL);
     expect(init!.method).toBe("POST");
-    expect((init!.headers as Record<string, string>)["api-key"]).toBe(KEY);
+    expect((init!.headers as Record<string, string>).authorization).toBe(`Bearer ${KEY}`);
     expect(init!.signal).toBeInstanceOf(AbortSignal);
     const b = sentBody(f);
-    expect(b.sender).toEqual({ email: "lisvany.alonso@ntsprint.com", name: "OnlyBugs" });
-    expect(b.to).toEqual([{ email: "a@x.com" }, { email: "b@y.org" }]);
+    expect(b.from).toBe("OnlyBugs <onboarding@resend.dev>");
+    expect(b.to).toEqual(["a@x.com", "b@y.org"]);
     expect(b.subject).toBe("OnlyBugs: 2 critical vulnerabilities — 2026-12-10");
-    expect(b.htmlContent).toContain("Remote code execution in Foo");
-    expect(b.textContent).toContain("Second");
-    expect(status(meta)).toMatchObject({ status: "sent", count: 2 });
+    expect(b.html).toContain("Remote code execution in Foo");
+    expect(b.text).toContain("Second");
+    expect(status(meta)).toMatchObject({ status: "sent", count: 2, id: "re_123" });
     expect(logs.join("\n")).not.toContain("SECRETSECRET");
+  });
+
+  it("From header: default sender, sanitized display name", async () => {
+    const f = mockFetch();
+    const { db } = fakeD1([row()]);
+    await runDigest(env(db, { DIGEST_FROM: undefined, DIGEST_FROM_NAME: 'Evil <x@y.z>"\r\nBcc: a@b.c' }), SCHED);
+    expect(sentBody(f).from).toBe("Evil x@y.zBcc: a@b.c <onboarding@resend.dev>");
   });
 
   it("a second invocation the same day does not send", async () => {
@@ -232,7 +239,7 @@ describe("runDigest", () => {
     expect(sqls.filter((s) => s.startsWith("INSERT INTO meta"))).toHaveLength(5);
   });
 
-  it("Brevo 4xx: definite rejection, records failed with the status, keeps the claim, never re-sends; key never logged", async () => {
+  it("Resend 4xx: definite rejection, records failed with the status, keeps the claim, never re-sends; key never logged", async () => {
     for (const code of [400, 401, 403, 429]) {
       const f = mockFetch(async () => new Response(`{"code":"unauthorized","message":"Key ${KEY} not found"}`, { status: code }));
       const { db, meta } = fakeD1([row()]);
@@ -249,7 +256,7 @@ describe("runDigest", () => {
     expect(all).not.toContain("SECRETSECRET");
   });
 
-  it("Brevo 5xx: may have been accepted, so records failed-unknown with the status; keeps the claim, never re-sends", async () => {
+  it("Resend 5xx: may have been accepted, so records failed-unknown with the status; keeps the claim, never re-sends", async () => {
     for (const code of [500, 502, 503]) {
       const f = mockFetch(async () => new Response(`{"message":"internal error ${KEY}"}`, { status: code }));
       const { db, meta } = fakeD1([row()]);
@@ -276,7 +283,7 @@ describe("runDigest", () => {
     );
     const { db, meta } = fakeD1([row()]);
     const p = runDigest(env(db), SCHED);
-    await vi.advanceTimersByTimeAsync(BREVO_TIMEOUT_MS - 1);
+    await vi.advanceTimersByTimeAsync(RESEND_TIMEOUT_MS - 1);
     expect(meta.get(DAY_KEY)).toContain('"sending"');
     await vi.advanceTimersByTimeAsync(1);
     expect(await p).toMatchObject({ status: "failed-unknown", count: 1 });
@@ -412,7 +419,7 @@ describe("scheduled dispatch", () => {
   it("digest cron without a key skips cleanly", async () => {
     const { db, sqls } = fakeD1([row()]);
     const { c, waits } = ctx();
-    await worker.scheduled(ctl("0 16 * * *"), env(db, { BREVO_API_KEY: undefined }), c);
+    await worker.scheduled(ctl("0 16 * * *"), env(db, { RESEND_API_KEY: undefined }), c);
     await Promise.all(waits);
     expect(sqls).toEqual([]);
     expect(runIngestion).not.toHaveBeenCalled();

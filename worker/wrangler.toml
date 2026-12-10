@@ -25,10 +25,10 @@ RETENTION_DAYS = "120"
 AGGREGATE_EVERY_MIN = "60"
 # Public site URL, used for links in Slack notifications and the email digest. Secret SLACK_WEBHOOK_URL: see README.
 SITE_URL = "https://onlybugs-d5g.pages.dev"
-# Daily email digest (Brevo). Secret BREVO_API_KEY: see README; without it the digest is skipped.
+# Daily email digest (Resend). Secret RESEND_API_KEY: see README; without it the digest is skipped.
 # DIGEST_TO may be a comma-separated list.
 DIGEST_TO = "g1-team7@ntsprint.com"
-DIGEST_FROM = "lisvany.alonso@ntsprint.com"
+DIGEST_FROM = "onboarding@resend.dev"
 DIGEST_FROM_NAME = "OnlyBugs"
 
 [[d1_databases]]
