@@ -22,6 +22,8 @@ KEV_MAX_BYTES = "150000"
 EPSS_BATCH = "100"
 RETENTION_DAYS = "120"
 AGGREGATE_EVERY_MIN = "60"
+# Public site URL, used for links in Slack notifications. Secret SLACK_WEBHOOK_URL: see README.
+SITE_URL = "https://onlybugs-d5g.pages.dev"
 
 [[d1_databases]]
 binding = "DB"

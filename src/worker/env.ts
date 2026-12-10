@@ -26,9 +26,15 @@ export interface Env {
   DISABLE_SOURCES?: string;
   /** "1" = ignore next_run_at and treat every source as due (local testing). */
   FORCE_ALL_DUE?: string;
+  /** Max items listed in one Slack notification (default 10); the rest are summarised as "...and K more". */
+  SLACK_MAX_ITEMS?: string;
+  /** Public site URL used for the "more" link in Slack messages (default https://onlybugs-d5g.pages.dev). */
+  SITE_URL?: string;
   // Secrets (optional)
   NVD_API_KEY?: string;
   GITHUB_TOKEN?: string;
+  /** Slack Incoming Webhook URL. Unset/empty = Slack notifications disabled. Never log it. */
+  SLACK_WEBHOOK_URL?: string;
 }
 
 export function intEnv(v: string | undefined, def: number, min = 0, max = Number.MAX_SAFE_INTEGER): number {

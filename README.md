@@ -335,6 +335,23 @@ secrets (Settings → Secrets and variables → Actions); without them the deplo
 Worker secrets such as `GITHUB_TOKEN` and `NVD_API_KEY` stay in Cloudflare (`wrangler secret put`) and are
 not needed by the workflow.
 
+## Slack notifications
+
+New critical vulnerabilities (and existing items that escalate to critical) are posted to Slack as one
+message per cron run. Incoming Webhooks are free.
+
+1. Create a Slack app at api.slack.com/apps, then Incoming Webhooks, Add New Webhook to Workspace, and
+   choose the channel.
+2. Store the webhook URL as a Worker secret (it is never logged):
+   `npx wrangler secret put SLACK_WEBHOOK_URL -c worker/wrangler.toml`
+
+Without the secret, nothing is sent. Optional vars (`worker/wrangler.toml` `[vars]`):
+
+- `SLACK_MAX_ITEMS`: items listed per message (default 10); the rest become an "...and K more" link.
+- `SITE_URL`: site used for that link (default `https://onlybugs-d5g.pages.dev`).
+
+A Slack failure is logged and never fails ingestion.
+
 ## Future: email notifications
 
 Not built in v1, but the seams are in place:
