@@ -321,6 +321,20 @@ The first cron runs bootstrap each source with its newest entries; NVD pages thr
 through its newest ~80 entries over the following runs. Check progress at `/api/sources` or the **Sources**
 button in the UI.
 
+### Automatic deploys (GitHub Actions)
+
+`.github/workflows/deploy.yml` runs the typecheck and tests on every push and pull request. On pushes to
+`main` it then applies D1 migrations, deploys the Worker and deploys the Pages site. It needs two repository
+secrets (Settings → Secrets and variables → Actions); without them the deploy job is skipped with a warning:
+
+- `CLOUDFLARE_ACCOUNT_ID`: shown by `npx wrangler whoami` or in the Cloudflare dashboard sidebar.
+- `CLOUDFLARE_API_TOKEN`: create at dash.cloudflare.com → My Profile → API Tokens → Create Token → Custom
+  token, scoped to your account, with **Account → Workers Scripts: Edit**, **Account → D1: Edit** and
+  **Account → Cloudflare Pages: Edit**.
+
+Worker secrets such as `GITHUB_TOKEN` and `NVD_API_KEY` stay in Cloudflare (`wrangler secret put`) and are
+not needed by the workflow.
+
 ## Future: email notifications
 
 Not built in v1, but the seams are in place:
