@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Example Vendor PSIRT</title>
+    <link>https://psirt.example.com</link>
+    <atom:link href="https://psirt.example.com/rss.xml" rel="self" type="application/rss+xml" />
+    <item>
+      <title><![CDATA[FortiOS SSL-VPN heap overflow (CVE-2026-11111) & more]]></title>
+      <link>https://psirt.example.com/advisories/FG-IR-26-001?utm_source=rss</link>
+      <guid isPermaLink="false">FG-IR-26-001</guid>
+      <pubDate>Tue, 24 Nov 2026 08:00:00 -0800</pubDate>
+      <category>Critical</category>
+      <category><![CDATA[FortiOS]]></category>
+      <description>&lt;p&gt;A heap-based buffer overflow in FortiOS SSL-VPN may allow a remote unauthenticated attacker to execute arbitrary code. &lt;b&gt;Fortinet is aware of an instance where this vulnerability was exploited in the wild.&lt;/b&gt;&lt;/p&gt;&lt;script&gt;alert(1)&lt;/script&gt;</description>
+    </item>
+    <item
+      Revision="1.0">
+      <title>Cisco IOS XE Web UI Privilege Escalation</title>
+      <link>https://psirt.example.com/advisories/cisco-sa-iosxe</link>
+      <guid>cisco-sa-iosxe</guid>
+      <dc:date>2026-11-20T10:00:00Z</dc:date>
+      <content:encoded><![CDATA[<p>Security Impact Rating: High. Fixed in version 17.9.5.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Item &amp; entity &#8217;test&#x2019;</title>
+      <link>https://psirt.example.com/advisories/3</link>
+      <pubDate>Mon, 23 Nov 2026 08:00:00 +0000</pubDate>
+      <description>Plain text, no CVE.</description>
+    </item>
+  </channel>
+</rss>

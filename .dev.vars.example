@@ -1,0 +1,6 @@
+# Copy to .dev.vars for local development (never commit .dev.vars).
+# In production set these with: npx wrangler secret put NAME -c worker/wrangler.toml
+# Optional: raises NVD rate limit (5 -> 50 requests / 30 s). https://nvd.nist.gov/developers/request-an-api-key
+NVD_API_KEY=
+# Optional: fine-grained token with no scopes; raises GitHub API limit (60 -> 5000 requests / h).
+GITHUB_TOKEN=

@@ -1,0 +1,25 @@
+{
+  "name": "onlybugs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OnlyBugs: one-stop aggregator of vulnerabilities, threats, exploits, bugs and outages, on Cloudflare Workers + Pages + D1.",
+  "type": "module",
+  "scripts": {
+    "dev:worker": "wrangler dev -c worker/wrangler.toml --test-scheduled --persist-to .wrangler/state --port 8787",
+    "dev:pages": "wrangler pages dev public --persist-to .wrangler/state --port 8788",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "db:migrate:local": "wrangler d1 migrations apply onlybugs --local --persist-to .wrangler/state",
+    "db:migrate:remote": "wrangler d1 migrations apply onlybugs --remote",
+    "deploy:worker": "wrangler d1 migrations apply onlybugs --remote -c worker/wrangler.toml && wrangler deploy -c worker/wrangler.toml",
+    "deploy:pages": "wrangler pages deploy public --project-name onlybugs",
+    "bench:cpu": "vitest run --config vitest.bench.config.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261125.1",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4",
+    "wrangler": "4.168.0"
+  }
+}

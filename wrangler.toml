@@ -1,0 +1,13 @@
+# Cloudflare Pages project (static site in public/ + Pages Functions in functions/).
+# Local: npm run dev:pages     Deploy: npm run deploy:pages
+name = "onlybugs"
+pages_build_output_dir = "./public"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "onlybugs"
+# Replace with the id printed by `npx wrangler d1 create onlybugs` (same id in worker/wrangler.toml).
+database_id = "d700f3c8-002f-40fd-8eef-2408491f888e"
+migrations_dir = "migrations"
