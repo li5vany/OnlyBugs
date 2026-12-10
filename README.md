@@ -371,7 +371,7 @@ adds an "… and K more" link to `SITE_URL/?tier=critical`.
 
 ### Setup (Resend free plan)
 
-1. Sign up at https://resend.com with `g1-team7@ntsprint.com` and confirm the email from that inbox.
+1. Sign up at https://resend.com with `lisvany.alonso@ntsprint.com` (the `DIGEST_TO` address) and confirm the email from that inbox. To reach the team, add an Outlook rule that forwards "OnlyBugs:" mails to `g1-team7@ntsprint.com` (Microsoft 365 groups usually reject external senders but accept internal forwards).
 2. **API Keys → Create API Key** with **Sending access**, then store it as a Worker secret (it is never logged):
 
    ```bash
@@ -381,14 +381,14 @@ adds an "… and K more" link to `SITE_URL/?tier=critical`.
 Free plan: 3,000 emails/month and 100/day.
 
 **Limitation:** without a verified domain, Resend only lets you send from `onboarding@resend.dev` and only
-to the account's own address (`g1-team7@ntsprint.com`), which is why those are the defaults. To send to
+to the account's own address (`lisvany.alonso@ntsprint.com`), which is why those are the defaults. To send to
 other recipients or from an `@ntsprint.com` address, IT must verify the domain in Resend (**Domains → Add
 Domain**, then add the DNS records Resend shows), after which `DIGEST_FROM` / `DIGEST_TO` can be changed.
 
 Without the secret the digest cron logs `digest.skip` and does nothing (the day is not marked as done).
 Vars in `worker/wrangler.toml` `[vars]`:
 
-- `DIGEST_TO`: recipients, comma-separated (`g1-team7@ntsprint.com`).
+- `DIGEST_TO`: recipients, comma-separated (`lisvany.alonso@ntsprint.com`).
 - `DIGEST_FROM` / `DIGEST_FROM_NAME`: sender address (default `onboarding@resend.dev`) and display name (default `OnlyBugs`).
 - `SITE_URL`: used for the links in the email.
 

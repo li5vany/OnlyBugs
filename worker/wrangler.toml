@@ -27,7 +27,7 @@ AGGREGATE_EVERY_MIN = "60"
 SITE_URL = "https://onlybugs-d5g.pages.dev"
 # Daily email digest (Resend). Secret RESEND_API_KEY: see README; without it the digest is skipped.
 # DIGEST_TO may be a comma-separated list.
-DIGEST_TO = "g1-team7@ntsprint.com"
+DIGEST_TO = "lisvany.alonso@ntsprint.com"
 DIGEST_FROM = "onboarding@resend.dev"
 DIGEST_FROM_NAME = "OnlyBugs"
 
