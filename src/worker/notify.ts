@@ -3,8 +3,8 @@
 // Called once per ingestion run, after the upsert, with the items that are
 // *new* and high-priority, plus existing items that *escalated* (e.g. became
 // exploited / KEV). Implemented: Slack (Incoming Webhook, one POST per run, only
-// critical items). Email is not sent from here: the daily email digest is a
-// separate cron (src/worker/digest.ts) that reads critical items from D1.
+// critical items). Email is not sent from here: the daily digest is the RSS feed
+// /digest.xml (functions/digest.xml.ts) that reads critical items from D1.
 //
 // Keeping it as a single function boundary means ingestion never blocks on
 // delivery, and failures here must never fail the run.

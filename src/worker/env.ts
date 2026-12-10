@@ -28,21 +28,13 @@ export interface Env {
   FORCE_ALL_DUE?: string;
   /** Max items listed in one Slack notification (default 10); the rest are summarised as "...and K more". */
   SLACK_MAX_ITEMS?: string;
-  /** Public site URL used for the "more" links in Slack messages and the email digest (default https://onlybugs-d5g.pages.dev). */
+  /** Public site URL used for the "more" links in Slack messages (default https://onlybugs-d5g.pages.dev). */
   SITE_URL?: string;
   // Secrets (optional)
   NVD_API_KEY?: string;
   GITHUB_TOKEN?: string;
   /** Slack Incoming Webhook URL. Unset/empty = Slack notifications disabled. Never log it. */
   SLACK_WEBHOOK_URL?: string;
-  /** Resend API key for the daily email digest. Unset/empty = digest disabled (the day is not claimed). Never log it. */
-  RESEND_API_KEY?: string;
-  /** Digest recipients, comma-separated. */
-  DIGEST_TO?: string;
-  /** Digest sender address (default onboarding@resend.dev; other addresses need a domain verified in Resend). */
-  DIGEST_FROM?: string;
-  /** Digest sender display name (default "OnlyBugs"). */
-  DIGEST_FROM_NAME?: string;
 }
 
 export function intEnv(v: string | undefined, def: number, min = 0, max = Number.MAX_SAFE_INTEGER): number {

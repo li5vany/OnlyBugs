@@ -59,18 +59,19 @@ src/shared/                   code shared by Worker and Pages Functions
   query.ts                    query-string -> parameterized SQL (filters, sort, FTS)
   api.ts                      JSON/caching helpers for Pages Functions
 src/worker/                   ingestion Worker
-  index.ts                    scheduled() entry: dispatches on cron (ingestion / daily digest)
+  index.ts                    scheduled() entry: ingestion
   pipeline.ts                 rotation, budgets, merge, upsert, EPSS, prune
   fetcher.ts                  conditional fetch, capped streaming reads, change hash
   feed.ts                     string-based RSS 2.0 / RSS 1.0 / Atom parser
   adapters/                   rss, kev, nvd, ghsa, misc (Red Hat, ransomware.live)
   store.ts                    D1 statements (batched)
   notify.ts                   notification hook (Slack)
-  digest.ts                   daily email digest of critical items (Resend), once per day
 worker/wrangler.toml          Worker config (cron, vars, D1 binding)
 wrangler.toml                 Pages config (pages_build_output_dir, D1 binding)
 functions/api/*.ts            Pages Functions: /api/items, /api/facets, /api/sources, /api/item/:id, /api/stats, /api/meta
 functions/feed.xml.ts         /feed.xml (RSS of any filtered view)
+functions/digest.xml.ts       /digest.xml (RSS of the last completed daily window of critical items)
+  (shared window/query/RSS code: src/shared/digest.ts)
 public/                       index.html, app.js, styles.css (vanilla, no build step)
 test/                         Vitest: classifier, merge, parsers (fixtures), adapters, query builder
 scripts/*.cpu.ts              CPU benchmark against the real sources (npm run bench:cpu)
@@ -354,96 +355,37 @@ Without the secret, nothing is sent. Optional vars (`worker/wrangler.toml` `[var
 
 A Slack failure is logged and never fails ingestion.
 
-## Daily email digest
+## Daily digest via Power Automate
 
-Once a day at **16:00 UTC (12:00 AST)** the Worker emails the critical vulnerabilities of the last 24 hours to
-`DIGEST_TO`, through the Resend email API (free plan: 3,000 emails/month, 100/day). If there are none, nothing
-is sent.
+The daily digest is an RSS feed, **https://onlybugs-d5g.pages.dev/digest.xml**, that a Microsoft Power Automate
+flow reads once a day and emails from your own Outlook. The Worker sends no email.
 
-**What is included:** items with tier `critical` whose `critical_at` falls in the 24 h window
-`[previous day 16:00Z, today 16:00Z)`. `critical_at` (migration `0003_digest.sql`) is the first time the item
-was critical *in OnlyBugs*: its `first_seen_at` if it arrived as critical, or the time of the ingestion run
-that escalated it. It is OnlyBugs' own clock and never changes once set, and the daily windows tile exactly,
-so every item appears in exactly one digest: none is missed because a feed published it late
-(`published_at`) and none repeats because a feed edited it (`updated_at`). Items that are no longer critical
-at send time are left out. Exploited items come first, then by CVSS descending; the email lists up to 50 and
-adds an "… and K more" link to `SITE_URL/?tier=critical`.
+**Window.** The feed lists the critical items of the most recent *completed* daily window, from 16:00 UTC the
+previous day to 16:00 UTC (**12:00-12:00 AST**), up to 100 items, exploited first, then CVSS descending, then
+EPSS. Before 16:00 UTC the feed shows the window that ended yesterday; from 16:00 UTC it shows the one that
+ended today. `?date=YYYY-MM-DD` selects the window ending at 16:00 UTC on that day (a malformed or
+impossible date returns 400). An empty window returns a valid feed with zero items.
 
-### Setup (Resend free plan)
+**Each item appears in exactly one day.** Items are selected by `critical_at` (migration `0003_digest.sql`),
+the first time the item was critical *in OnlyBugs*: its `first_seen_at` if it arrived as critical, or the time
+of the ingestion run that escalated it. It is OnlyBugs' own clock and never changes once set, and the daily
+windows tile exactly, so no item is missed because a feed published it late (`published_at`) and none
+repeats because a feed edited it (`updated_at`).
 
-1. Sign up at https://resend.com with `lisvany.alonso@ntsprint.com` (the `DIGEST_TO` address) and confirm the email from that inbox. To reach the team, add an Outlook rule that forwards "OnlyBugs:" mails to `g1-team7@ntsprint.com` (Microsoft 365 groups usually reject external senders but accept internal forwards).
-2. **API Keys → Create API Key** with **Sending access**, then store it as a Worker secret (it is never logged):
+Each `<item>` has the title (prefixed `[EXPLOITED]` / `[RANSOMWARE]`), the source link (or the OnlyBugs item
+page), the uid as non-permalink `guid`, `critical_at` as `pubDate`, and a plain-text description with CVE ids,
+CVSS, EPSS %, vendor/product and source. Responses carry `Cache-Control: public, max-age=300`.
 
-   ```bash
-   npx wrangler secret put RESEND_API_KEY -c worker/wrangler.toml
-   ```
+### Power Automate flow
 
-Free plan: 3,000 emails/month and 100/day.
+1. **Recurrence**: daily at **16:05**, time zone left empty (**UTC**) — that is 12:05 AST, just after the 12:00 AST window end, and it never shifts with daylight saving.
+2. **RSS: List all RSS feed items** with feed URL `https://onlybugs-d5g.pages.dev/digest.xml`.
+3. **Condition**: `length(body('List_all_RSS_feed_items'))` is greater than 0 (skip empty days).
+4. **Office 365 Outlook: Send an email (V2)** to `g1-team7@ntsprint.com`, with the subject `OnlyBugs critical digest` and a body built from the feed items (title, link, description).
 
-**Limitation:** without a verified domain, Resend only lets you send from `onboarding@resend.dev` and only
-to the account's own address (`lisvany.alonso@ntsprint.com`), which is why those are the defaults. To send to
-other recipients or from an `@ntsprint.com` address, IT must verify the domain in Resend (**Domains → Add
-Domain**, then add the DNS records Resend shows), after which `DIGEST_FROM` / `DIGEST_TO` can be changed.
-
-Without the secret the digest cron logs `digest.skip` and does nothing (the day is not marked as done).
-Vars in `worker/wrangler.toml` `[vars]`:
-
-- `DIGEST_TO`: recipients, comma-separated (`lisvany.alonso@ntsprint.com`).
-- `DIGEST_FROM` / `DIGEST_FROM_NAME`: sender address (default `onboarding@resend.dev`) and display name (default `OnlyBugs`).
-- `SITE_URL`: used for the links in the email.
-
-The schedule is the `"0 16 * * *"` entry in `[triggers] crons`. That trigger runs **only** the digest; the
-`"*/10 * * * *"` trigger runs ingestion as before.
-
-### At most one email per day
-
-Before sending, the run claims the key `digest:YYYY-MM-DD` (UTC date of the run, which at 16:00Z is also the
-AST date) in the `meta` table with a single `INSERT … ON CONFLICT DO NOTHING`; only the invocation whose
-insert created the row may send, so duplicate or concurrent cron invocations cannot send twice. The row then
-records the outcome as JSON:
-
-| status | meaning |
-| --- | --- |
-| `empty` | no critical items in the window; nothing sent |
-| `sent` | Resend accepted the email (its `id` is stored) (`count` = items) |
-| `failed` | Resend rejected the request with a 4xx (`http`), so nothing was sent |
-| `failed-unknown` | Resend answered 5xx (`http`), or a timeout (15 s) or network error: the email may or may not have gone out |
-| `sending` | claimed, outcome not recorded (the run died mid-way) |
-
-The claim is **never released** and nothing retries automatically, so no failure can lead to a second email.
-A failed day is skipped (errors are logged as `digest.failed` / `digest.failed_unknown`, without the API
-key); the next day's digest covers only its own window, and the items remain on the site. Check a day with:
-
-```bash
-npx wrangler d1 execute onlybugs --remote -c worker/wrangler.toml --command "SELECT k, v FROM meta WHERE k LIKE 'digest:%' ORDER BY k DESC LIMIT 7"
-```
-
-### Testing the digest locally
-
-There is no HTTP endpoint for the digest. Trigger it through the local scheduled-event route of
-`wrangler dev --test-scheduled` (this only exists in local dev):
-
-```bash
-npm run db:migrate:local
-npm run dev:worker
-curl "http://127.0.0.1:8787/__scheduled?cron=0+16+*+*+*"
-```
-
-With no `RESEND_API_KEY` in `.dev.vars` it only logs `digest.skip`, which is the safe default.
-
-**Careful with a real key.** Local dev uses the local D1 in `.wrangler/state`, so its once-per-day claim is
-separate from production's and does **not** protect the team list. A local run with a real `RESEND_API_KEY`
-sends to `DIGEST_TO`, which defaults to the team address from `worker/wrangler.toml`; that would be a second
-email to the team that day. Before putting a key in `.dev.vars`, override the recipient there too
-(`DIGEST_TO=you@example.com`, as in `.dev.vars.example`). A second trigger on the same UTC day logs
-`digest.already_done`. To repeat it locally, delete the local claim:
-`npx wrangler d1 execute onlybugs --local --persist-to .wrangler/state -c worker/wrangler.toml --command "DELETE FROM meta WHERE k LIKE 'digest:%'"`.
-
-### Deliverability
-
-Until the domain is verified in Resend, the email comes from `onboarding@resend.dev` and may land in spam. To
-send from `ntsprint.com` with proper authentication, verify the domain in Resend (DNS records, including
-DKIM and SPF, shown there).
+The email is sent from your own mailbox, so no API keys or secrets are needed anywhere. It is sent at most
+once per day because the Recurrence fires once a day. If a run fails, re-run the flow from its history: the
+feed returns the same window until 16:00 UTC (use `?date=` to fetch an older day).
 
 ## Future: email notifications
 
@@ -452,7 +394,7 @@ Not built in v1, but the seams are in place:
 - `src/worker/notify.ts` exposes `notify(env, { created, escalated })`, called once per run after the upsert
   with **new** critical/exploited items and existing items that **escalated** (became exploited / critical).
   It posts to Slack today and is isolated so failures never affect ingestion. (The team-wide daily digest
-  above is separate: `src/worker/digest.ts`.)
+  above is separate: `functions/digest.xml.ts` + `src/shared/digest.ts`.)
 - Planned tables (migration `0002_subscriptions.sql`):
   - `subscriptions(id, email, filter_json, min_tier, mode 'instant'|'daily', confirmed_at, unsub_token, created_at, last_sent_at)` where `filter_json` uses exactly the `/api/items` query parameters, so the same `parseFilters()` / `buildWhere()` code evaluates them;
   - `notifications(subscription_id, item_id, sent_at, PRIMARY KEY(subscription_id, item_id))` for idempotency.

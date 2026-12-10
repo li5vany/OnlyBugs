@@ -1,20 +1,19 @@
-// Daily email digest: claim-before-send (once per day), Resend failure semantics, rendering/escaping and
-// cron dispatch. D1 is faked in memory; an extra block re-runs the key paths against real SQLite
-// (node:sqlite, when the Node version has it) to check the actual SQL.
+// Daily critical digest feed (/digest.xml): window computation, selection/ordering, RSS rendering and escaping,
+// the Pages Function handler. D1 is faked in memory; an extra block re-runs the key paths against real SQLite
+// (node:sqlite, when the Node version has it) to check the actual SQL and the critical_at logic.
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { onRequestGet } from "../functions/digest.xml";
 import type { ClassifiedItem } from "../src/shared/classify";
-import { RESEND_TIMEOUT_MS, RESEND_URL, digestWindow, loadDigestItems, renderDigest, runDigest, type DigestItem } from "../src/worker/digest";
-import type { Env } from "../src/worker/env";
-import worker from "../src/worker/index";
-import { runIngestion } from "../src/worker/pipeline";
+import { latestCompletedWindow, loadDigestItems, renderDigestRss, safeHttpUrl, windowForDate, type DigestItem } from "../src/shared/digest";
 import { upsertStmts } from "../src/worker/store";
 
-vi.mock("../src/worker/pipeline", () => ({ runIngestion: vi.fn(async () => ({})) }));
-
-const KEY = "xkeysib-SECRETSECRETSECRET";
 const SCHED = Date.UTC(2026, 11, 10, 16, 0, 3); // 2026-12-10 16:00:03Z = 12:00 AST
-const DAY_KEY = "digest:2026-12-10";
+const W = latestCompletedWindow(SCHED);
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 // ---------------------------------------------------------------- fake D1
 
@@ -55,256 +54,108 @@ function row(o: Partial<Row> = {}): Row {
   };
 }
 
-/** In-memory D1 covering exactly the statements digest.ts issues. Every call yields, so concurrent runs interleave. */
+/** In-memory D1 covering exactly the items query: filters by window, orders like the SQL, applies the limit. */
 function fakeD1(rows: Row[] = []) {
-  const meta = new Map<string, string>();
-  const sqls: string[] = [];
-  const yieldNow = () => Promise.resolve();
   const prepare = (sql: string) => {
     let p: unknown[] = [];
     const stmt = {
-      bind: (...args: unknown[]) => {
-        p = args;
-        return stmt;
-      },
-      first: async () => {
-        sqls.push(sql);
-        await yieldNow();
-        if (/SELECT v FROM meta/.test(sql)) return meta.has(p[0] as string) ? { v: meta.get(p[0] as string) } : null;
-        throw new Error(`unexpected first(): ${sql}`);
-      },
+      bind: (...args: unknown[]) => ((p = args), stmt),
       all: async () => {
-        sqls.push(sql);
-        await yieldNow();
         if (!/FROM items/.test(sql)) throw new Error(`unexpected all(): ${sql}`);
         const [start, end, , limit] = p as [string, string, number, number];
-        const hit = rows.filter((r) => {
-          const t = r.critical_at ?? r.first_seen_at;
-          return r.tier === "critical" && t >= start && t < end;
-        });
-        return { results: hit.slice(0, limit).map((r) => ({ ...r, total: hit.length })) };
-      },
-      run: async () => {
-        sqls.push(sql);
-        await yieldNow();
-        const [k, v] = p as [string, string];
-        if (/INSERT INTO meta .* ON CONFLICT\(k\) DO NOTHING/s.test(sql)) {
-          if (meta.has(k)) return { success: true, meta: { changes: 0 } };
-          meta.set(k, v);
-          return { success: true, meta: { changes: 1 } };
-        }
-        if (/UPDATE meta SET v/.test(sql)) {
-          if (!meta.has(k)) return { success: true, meta: { changes: 0 } };
-          meta.set(k, v);
-          return { success: true, meta: { changes: 1 } };
-        }
-        throw new Error(`unexpected run(): ${sql}`);
+        const hit = rows
+          .filter((r) => {
+            const t = r.critical_at ?? r.first_seen_at;
+            return r.tier === "critical" && t >= start && t < end;
+          })
+          .sort(
+            (a, b) =>
+              b.exploited - a.exploited ||
+              (b.cvss_score ?? -1) - (a.cvss_score ?? -1) ||
+              (b.epss ?? -1) - (a.epss ?? -1) ||
+              (a.uid < b.uid ? -1 : 1),
+          );
+        return { results: hit.slice(0, limit).map((r) => ({ ...r, critical_at: r.critical_at ?? r.first_seen_at, total: hit.length })) };
       },
     };
     return stmt;
   };
-  return { db: { prepare } as unknown as D1Database, meta, sqls };
+  return { prepare } as unknown as D1Database;
 }
 
-const status = (meta: Map<string, string>, k = DAY_KEY) => (meta.has(k) ? JSON.parse(meta.get(k)!) : undefined);
+const ctxFor = (db: D1Database, qs = "") =>
+  ({ request: new Request(`https://onlybugs-d5g.pages.dev/digest.xml${qs}`), env: { DB: db } }) as unknown as Parameters<typeof onRequestGet>[0];
 
-function env(db: D1Database, o: Partial<Env> = {}): Env {
-  return {
-    DB: db,
-    RESEND_API_KEY: KEY,
-    DIGEST_TO: "g1-team7@ntsprint.com",
-    DIGEST_FROM: "onboarding@resend.dev",
-    DIGEST_FROM_NAME: "OnlyBugs",
-    SITE_URL: "https://site.example/",
-    ...o,
-  } as Env;
-}
-
-type FetchImpl = (u: string, i?: RequestInit) => Promise<Response>;
-function mockFetch(impl: FetchImpl = async () => new Response('{"id":"re_123"}', { status: 200 })) {
-  const f = vi.fn(impl);
-  vi.stubGlobal("fetch", f);
-  return f;
-}
-const sentBody = (f: ReturnType<typeof mockFetch>, n = 0) => JSON.parse(f.mock.calls[n][1]!.body as string);
-
-let logs: string[] = [];
-beforeEach(() => {
-  logs = [];
-  for (const level of ["log", "warn", "error", "info"] as const) {
-    vi.spyOn(console, level).mockImplementation((...a: unknown[]) => {
-      logs.push(a.map(String).join(" "));
-    });
-  }
-});
-afterEach(() => {
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-});
-
-// ---------------------------------------------------------------- behaviour
+// ---------------------------------------------------------------- window
 
 describe("digest window", () => {
-  it("is the 24 h ending at 16:00Z of the scheduled UTC date; consecutive days tile", () => {
-    expect(digestWindow(SCHED)).toEqual({ date: "2026-12-10", startIso: "2026-12-09T16:00:00.000Z", endIso: "2026-12-10T16:00:00.000Z" });
-    const next = digestWindow(SCHED + 86_400_000);
-    expect(next.startIso).toBe("2026-12-10T16:00:00.000Z");
-  });
-});
-
-describe("runDigest", () => {
-  it("without RESEND_API_KEY: no claim, no query, no send", async () => {
-    const f = mockFetch();
-    for (const k of [undefined, "", "   "]) {
-      const { db, meta, sqls } = fakeD1([row()]);
-      const r = await runDigest(env(db, { RESEND_API_KEY: k }), SCHED);
-      expect(r.status).toBe("skipped-no-key");
-      expect(sqls).toEqual([]);
-      expect(meta.size).toBe(0);
-    }
-    expect(f).not.toHaveBeenCalled();
-  });
-
-  it("without valid recipients/sender: no claim, no send", async () => {
-    const f = mockFetch();
-    const { db, meta } = fakeD1([row()]);
-    expect((await runDigest(env(db, { DIGEST_TO: " , not-an-email" }), SCHED)).status).toBe("skipped-config");
-    expect((await runDigest(env(db, { DIGEST_FROM: "" }), SCHED)).status).toBe("skipped-config");
-    expect(meta.size).toBe(0);
-    expect(f).not.toHaveBeenCalled();
-  });
-
-  it("no criticals in the window: no email, day recorded as empty", async () => {
-    const f = mockFetch();
-    const { db, meta } = fakeD1([
-      row({ tier: "high", uid: "h" }),
-      row({ uid: "old", critical_at: "2026-12-09T15:59:59.999Z" }), // yesterday's window
-      row({ uid: "late", critical_at: "2026-12-10T16:00:00.000Z" }), // tomorrow's window
-    ]);
-    const r = await runDigest(env(db), SCHED);
-    expect(r).toMatchObject({ status: "empty", count: 0 });
-    expect(f).not.toHaveBeenCalled();
-    expect(status(meta)).toMatchObject({ status: "empty", count: 0 });
-    // and it stays done for the day
-    expect((await runDigest(env(db), SCHED + 60_000)).status).toBe("already-claimed");
-    expect(f).not.toHaveBeenCalled();
-  });
-
-  it("sends once with the Resend payload, then records sent", async () => {
-    const f = mockFetch();
-    const { db, meta } = fakeD1([row(), row({ uid: "CVE-2026-0002", title: "Second", critical_at: null, first_seen_at: "2026-12-10T01:00:00.000Z" })]);
-    const r = await runDigest(env(db, { DIGEST_TO: "a@x.com, b@y.org ,a@x.com" }), SCHED);
-    expect(r).toMatchObject({ status: "sent", count: 2, date: "2026-12-10" });
-    expect(f).toHaveBeenCalledTimes(1);
-    const [url, init] = f.mock.calls[0];
-    expect(url).toBe(RESEND_URL);
-    expect(init!.method).toBe("POST");
-    expect((init!.headers as Record<string, string>).authorization).toBe(`Bearer ${KEY}`);
-    expect(init!.signal).toBeInstanceOf(AbortSignal);
-    const b = sentBody(f);
-    expect(b.from).toBe("OnlyBugs <onboarding@resend.dev>");
-    expect(b.to).toEqual(["a@x.com", "b@y.org"]);
-    expect(b.subject).toBe("OnlyBugs: 2 critical vulnerabilities — 2026-12-10");
-    expect(b.html).toContain("Remote code execution in Foo");
-    expect(b.text).toContain("Second");
-    expect(status(meta)).toMatchObject({ status: "sent", count: 2, id: "re_123" });
-    expect(logs.join("\n")).not.toContain("SECRETSECRET");
-  });
-
-  it("From header: default sender, sanitized display name", async () => {
-    const f = mockFetch();
-    const { db } = fakeD1([row()]);
-    await runDigest(env(db, { DIGEST_FROM: undefined, DIGEST_FROM_NAME: 'Evil <x@y.z>"\r\nBcc: a@b.c' }), SCHED);
-    expect(sentBody(f).from).toBe("Evil x@y.zBcc: a@b.c <onboarding@resend.dev>");
-  });
-
-  it("a second invocation the same day does not send", async () => {
-    const f = mockFetch();
-    const { db } = fakeD1([row()]);
-    expect((await runDigest(env(db), SCHED)).status).toBe("sent");
-    expect((await runDigest(env(db), SCHED + 5 * 60_000)).status).toBe("already-claimed");
-    expect((await runDigest(env(db), Date.UTC(2026, 11, 10, 23, 59))).status).toBe("already-claimed");
-    expect(f).toHaveBeenCalledTimes(1);
-  });
-
-  it("concurrent invocations: exactly one claim wins and one email is sent", async () => {
-    const f = mockFetch();
-    const { db, sqls } = fakeD1([row()]);
-    const results = await Promise.all(Array.from({ length: 5 }, () => runDigest(env(db), SCHED)));
-    expect(f).toHaveBeenCalledTimes(1);
-    expect(results.filter((r) => r.status === "sent")).toHaveLength(1);
-    expect(results.filter((r) => r.status === "already-claimed")).toHaveLength(4);
-    // They really raced on the claim (all passed the cheap pre-check).
-    expect(sqls.filter((s) => s.startsWith("INSERT INTO meta"))).toHaveLength(5);
-  });
-
-  it("Resend 4xx: definite rejection, records failed with the status, keeps the claim, never re-sends; key never logged", async () => {
-    for (const code of [400, 401, 403, 429]) {
-      const f = mockFetch(async () => new Response(`{"code":"unauthorized","message":"Key ${KEY} not found"}`, { status: code }));
-      const { db, meta } = fakeD1([row()]);
-      const r = await runDigest(env(db), SCHED);
-      expect(r).toMatchObject({ status: "failed", httpStatus: code, count: 1 });
-      expect(status(meta)).toMatchObject({ status: "failed", http: code, count: 1 });
-      expect((await runDigest(env(db), SCHED + 10 * 60_000)).status).toBe("already-claimed");
-      expect(f).toHaveBeenCalledTimes(1);
-      vi.unstubAllGlobals();
-    }
-    const all = logs.join("\n");
-    expect(all).toContain("digest.failed");
-    expect(all).toContain("[redacted]");
-    expect(all).not.toContain("SECRETSECRET");
-  });
-
-  it("Resend 5xx: may have been accepted, so records failed-unknown with the status; keeps the claim, never re-sends", async () => {
-    for (const code of [500, 502, 503]) {
-      const f = mockFetch(async () => new Response(`{"message":"internal error ${KEY}"}`, { status: code }));
-      const { db, meta } = fakeD1([row()]);
-      const r = await runDigest(env(db), SCHED);
-      expect(r).toMatchObject({ status: "failed-unknown", httpStatus: code, count: 1 });
-      expect(status(meta)).toMatchObject({ status: "failed-unknown", reason: "http-5xx", http: code, count: 1 });
-      expect((await runDigest(env(db), SCHED + 10 * 60_000)).status).toBe("already-claimed");
-      expect(f).toHaveBeenCalledTimes(1);
-      vi.unstubAllGlobals();
-    }
-    const all = logs.join("\n");
-    expect(all).toContain("digest.failed_unknown");
-    expect(all).not.toContain("SECRETSECRET");
-  });
-
-  it("timeout (15 s abort): records failed-unknown, keeps the claim, no re-send", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(SCHED);
-    const f = mockFetch(
-      (_u, init) =>
-        new Promise<Response>((_res, rej) => {
-          init!.signal!.addEventListener("abort", () => rej(new DOMException(`aborted ${KEY}`, "AbortError")));
-        }),
-    );
-    const { db, meta } = fakeD1([row()]);
-    const p = runDigest(env(db), SCHED);
-    await vi.advanceTimersByTimeAsync(RESEND_TIMEOUT_MS - 1);
-    expect(meta.get(DAY_KEY)).toContain('"sending"');
-    await vi.advanceTimersByTimeAsync(1);
-    expect(await p).toMatchObject({ status: "failed-unknown", count: 1 });
-    expect(status(meta)).toMatchObject({ status: "failed-unknown", reason: "timeout" });
-    expect((await runDigest(env(db), SCHED + 60_000)).status).toBe("already-claimed");
-    expect(f).toHaveBeenCalledTimes(1);
-    expect(logs.join("\n")).not.toContain("SECRETSECRET");
-  });
-
-  it("network error: records failed-unknown and never surfaces the error text", async () => {
-    mockFetch(async () => {
-      throw new TypeError(`fetch failed for api-key ${KEY}`);
+  it("before 16:00Z: the window ended yesterday 16:00Z", () => {
+    expect(latestCompletedWindow(Date.UTC(2026, 11, 10, 15, 59, 59, 999))).toEqual({
+      date: "2026-12-09",
+      startIso: "2026-12-08T16:00:00.000Z",
+      endIso: "2026-12-09T16:00:00.000Z",
     });
-    const { db, meta } = fakeD1([row()]);
-    expect((await runDigest(env(db), SCHED)).status).toBe("failed-unknown");
-    expect(status(meta)).toMatchObject({ status: "failed-unknown", reason: "network" });
-    expect(logs.join("\n")).not.toContain("SECRETSECRET");
+    expect(latestCompletedWindow(Date.UTC(2026, 11, 10, 0, 0, 0)).endIso).toBe("2026-12-09T16:00:00.000Z");
+  });
+
+  it("at/after 16:00Z: the window ends today 16:00Z; consecutive windows tile", () => {
+    expect(latestCompletedWindow(Date.UTC(2026, 11, 10, 16, 0, 0))).toEqual({
+      date: "2026-12-10",
+      startIso: "2026-12-09T16:00:00.000Z",
+      endIso: "2026-12-10T16:00:00.000Z",
+    });
+    expect(latestCompletedWindow(Date.UTC(2026, 11, 10, 23, 59)).endIso).toBe("2026-12-10T16:00:00.000Z");
+    expect(latestCompletedWindow(SCHED + 86_400_000).startIso).toBe(W.endIso);
+  });
+
+  it("crosses month and year boundaries", () => {
+    expect(latestCompletedWindow(Date.UTC(2027, 0, 1, 3)).endIso).toBe("2026-12-31T16:00:00.000Z");
+    expect(windowForDate("2027-03-01")!.startIso).toBe("2027-02-28T16:00:00.000Z");
+  });
+
+  it("?date selects the window ending at 16:00Z that day", () => {
+    expect(windowForDate("2026-12-10")).toEqual(W);
+  });
+
+  it("windowForDate validates strictly", () => {
+    for (const bad of ["", "2026-12-1", "2026-2-10", "2026-02-30", "2026-13-01", "2026-12-10T00:00:00Z", " 2026-12-10", "2026-12-10 ", "20261210", "abcd-ef-gh", "2026-00-10", "2026-12-00", "2026-12-10\n"]) {
+      expect(windowForDate(bad), JSON.stringify(bad)).toBeNull();
+    }
+    expect(windowForDate("2028-02-29")).not.toBeNull();
+    expect(windowForDate("2027-02-29")).toBeNull();
   });
 });
 
-// ---------------------------------------------------------------- rendering
+// ---------------------------------------------------------------- selection + ordering
+
+describe("selection and ordering", () => {
+  it("only critical items in [start, end), exploited first, then CVSS desc (nulls last), then EPSS", async () => {
+    const db = fakeD1([
+      row({ uid: "a", cvss_score: 9.0 }),
+      row({ uid: "b", cvss_score: null }),
+      row({ uid: "c", cvss_score: 7.5, exploited: 1 }),
+      row({ uid: "d", cvss_score: 10 }),
+      row({ uid: "e", cvss_score: 9.9, exploited: 1 }),
+      row({ uid: "f", cvss_score: 9.0, epss: 0.9 }),
+      row({ uid: "h", tier: "high" }),
+      row({ uid: "old", critical_at: "2026-12-09T15:59:59.999Z" }),
+      row({ uid: "late", critical_at: "2026-12-10T16:00:00.000Z" }),
+      row({ uid: "start", critical_at: "2026-12-09T16:00:00.000Z", cvss_score: 1 }),
+    ]);
+    const { items, total } = await loadDigestItems(db, W);
+    expect(total).toBe(7);
+    expect(items.map((i) => i.uid)).toEqual(["e", "c", "d", "f", "a", "start", "b"]);
+  });
+
+  it("caps at 100 items", async () => {
+    const db = fakeD1(Array.from({ length: 130 }, (_, i) => row({ uid: `u${String(i).padStart(3, "0")}` })));
+    const res = await onRequestGet(ctxFor(db, "?date=2026-12-10"));
+    const xml = await res.text();
+    expect(xml.match(/<item>/g)).toHaveLength(100);
+  });
+});
+
+// ---------------------------------------------------------------- RSS rendering
 
 function item(o: Partial<DigestItem> = {}): DigestItem {
   return {
@@ -319,122 +170,116 @@ function item(o: Partial<DigestItem> = {}): DigestItem {
     vendor: "Acme",
     products: ["Foo"],
     source: "NVD",
+    criticalAt: "2026-12-10T09:00:00.000Z",
     ...o,
   };
 }
-const W = digestWindow(SCHED);
+const render = (items: DigestItem[]) => renderDigestRss(items, W, "https://site.example/", "https://site.example/digest.xml");
 
-describe("renderDigest", () => {
-  it("escapes all feed text in HTML", () => {
-    const { html, text } = renderDigest(
-      [item({ title: `<script>alert("x")</script> & 'q'`, vendor: "<b>Evil</b>", products: ['"><img src=x onerror=1>'], cveIds: ["<i>CVE</i>"], source: "<s>src" })],
-      1,
-      W,
-      { SITE_URL: "https://site.example" },
-    );
-    expect(html).not.toContain("<script>");
-    expect(html).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;q&#39;");
-    expect(html).not.toContain("<b>Evil");
-    expect(html).not.toContain("<img");
-    expect(html).not.toContain("<i>CVE");
-    expect(html).not.toContain("<s>src");
-    expect(text).toContain(`<script>alert("x")</script>`); // plain text is not HTML
+describe("renderDigestRss", () => {
+  it("renders the item fields", () => {
+    const xml = render([item({ exploited: true, ransomware: true })]);
+    expect(xml).toContain("<title>[EXPLOITED] [RANSOMWARE] Remote code execution in Foo</title>");
+    expect(xml).toContain("<link>https://example.com/a</link>");
+    expect(xml).toContain('<guid isPermaLink="false">CVE-2026-0001</guid>');
+    expect(xml).toContain("<pubDate>Thu, 10 Dec 2026 09:00:00 GMT</pubDate>");
+    expect(xml).toContain("<description>CVE-2026-0001 | CVSS 9.8 | EPSS 45.7% | Acme / Foo | source: NVD</description>");
+    expect(xml).toContain("<title>OnlyBugs daily critical digest \u2014 2026-12-10</title>");
+    expect(xml).toContain("2026-12-09 16:00 UTC to 2026-12-10 16:00 UTC");
   });
 
-  it("links only http(s) URLs", () => {
-    const { html, text } = renderDigest(
-      [item({ uid: "a", title: "JS", url: "javascript:alert(1)" }), item({ uid: "b", title: "DATA", url: "data:text/html,x" }), item({ uid: "c", title: "OK", url: "https://ok.example/p?a=1&b=2" })],
-      3,
-      W,
-      {},
-    );
-    expect(html).not.toContain("javascript:");
-    expect(html).not.toContain("data:text");
-    expect(text).not.toContain("javascript:");
-    expect(html).toContain("<strong>JS</strong>");
-    expect(html).toContain('href="https://ok.example/p?a=1&amp;b=2"');
+  it("no badges when not flagged", () => {
+    expect(render([item()])).toContain("<title>Remote code execution in Foo</title>");
   });
 
-  it("shows CVEs, CVSS, EPSS %, badges, vendor/product and source", () => {
-    const { html, text } = renderDigest([item({ exploited: true, ransomware: true })], 1, W, {});
-    expect(html).toContain("CVE-2026-0001 | CVSS 9.8 | EPSS 45.7%");
-    expect(html).toContain("EXPLOITED");
-    expect(html).toContain("RANSOMWARE");
-    expect(html).toContain("Acme / Foo | source: NVD");
-    expect(text).toContain("1. [EXPLOITED] [RANSOMWARE] Remote code execution in Foo");
-    expect(text).toContain("   https://example.com/a");
-  });
-
-  it("caps at 50 with an '… and K more' line linking to the critical view", () => {
-    const many = Array.from({ length: 50 }, (_, i) => item({ uid: `u${i}`, title: `T${i}` }));
-    const { html, text, subject } = renderDigest(many, 57, W, { SITE_URL: "https://site.example/" });
-    expect(subject).toBe("OnlyBugs: 57 critical vulnerabilities — 2026-12-10");
-    expect(html).toContain("… and 7 more.");
-    expect(html).toContain('href="https://site.example/?tier=critical"');
-    expect(text).toContain("… and 7 more: https://site.example/?tier=critical");
-    expect(text).toContain("50. T49");
-    expect(text).not.toContain("51. ");
-  });
-
-  it("singular subject", () => {
-    expect(renderDigest([item()], 1, W, {}).subject).toBe("OnlyBugs: 1 critical vulnerability — 2026-12-10");
-  });
-});
-
-describe("ordering", () => {
-  it("exploited first, then CVSS descending (nulls last)", async () => {
-    const { db } = fakeD1([
-      row({ uid: "a", cvss_score: 9.0 }),
-      row({ uid: "b", cvss_score: null }),
-      row({ uid: "c", cvss_score: 7.5, exploited: 1 }),
-      row({ uid: "d", cvss_score: 10 }),
-      row({ uid: "e", cvss_score: 9.9, exploited: 1 }),
+  it("escapes <script> and & everywhere and strips invalid XML characters", () => {
+    const xml = render([
+      item({ title: `<script>alert("x")</script> & co\u0001\u0008`, vendor: "<b>Evil</b>", products: ["a&b"], cveIds: ["<i>CVE</i>"], source: "<s>src", uid: "u&<1>", url: "https://ok.example/p?a=1&b=2" }),
     ]);
-    const { items, total } = await loadDigestItems(db, W);
-    expect(total).toBe(5);
-    expect(items.map((i) => i.uid)).toEqual(["e", "c", "d", "a", "b"]);
+    expect(xml).not.toContain("<script>");
+    expect(xml).not.toContain("<b>Evil");
+    expect(xml).not.toContain("<i>CVE");
+    expect(xml).not.toContain("<s>src");
+    expect(xml).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; co");
+    expect(xml).toContain("a&amp;b");
+    expect(xml).toContain('<guid isPermaLink="false">u&amp;&lt;1&gt;</guid>');
+    expect(xml).toContain("<link>https://ok.example/p?a=1&amp;b=2</link>");
+    expect(xml).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/);
+  });
+
+  it("never uses non-http(s) links; falls back to the OnlyBugs item page", () => {
+    const xml = render([
+      item({ uid: "a", url: "javascript:alert(1)" }),
+      item({ uid: "b", url: "data:text/html,x" }),
+      item({ uid: "c", url: "" }),
+      item({ uid: "d", url: "https://ok.example/p" }),
+    ]);
+    expect(xml).not.toContain("javascript:");
+    expect(xml).not.toContain("data:text");
+    expect(xml).toContain("<link>https://site.example/?id=a</link>");
+    expect(xml).toContain("<link>https://site.example/?id=b</link>");
+    expect(xml).toContain("<link>https://site.example/?id=c</link>");
+    expect(xml).toContain("<link>https://ok.example/p</link>");
+    expect(safeHttpUrl("ftp://x")).toBeNull();
+  });
+
+  it("an empty window gives a valid feed with zero items", () => {
+    const xml = render([]);
+    expect(xml).toContain('<rss version="2.0"');
+    expect(xml).toContain("</channel>");
+    expect(xml).not.toContain("<item>");
   });
 });
 
-// ---------------------------------------------------------------- cron dispatch
+// ---------------------------------------------------------------- handler
 
-describe("scheduled dispatch", () => {
-  function ctx() {
-    const waits: Promise<unknown>[] = [];
-    return { c: { waitUntil: (p: Promise<unknown>) => waits.push(p), passThroughOnException() {} } as unknown as ExecutionContext, waits };
-  }
-  const ctl = (cron: string) => ({ cron, scheduledTime: SCHED, noRetry() {} }) as ScheduledController;
-
-  it("digest cron runs only the digest", async () => {
-    const f = mockFetch();
-    const { db, meta } = fakeD1([row()]);
-    const { c, waits } = ctx();
-    await worker.scheduled(ctl("0 16 * * *"), env(db), c);
-    await Promise.all(waits);
-    expect(runIngestion).not.toHaveBeenCalled();
-    expect(f).toHaveBeenCalledTimes(1);
-    expect(status(meta)).toMatchObject({ status: "sent" });
+describe("GET /digest.xml", () => {
+  it("serves the latest completed window with RSS headers (before 16:00Z)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.UTC(2026, 11, 10, 15, 0));
+    const db = fakeD1([row({ uid: "today", critical_at: "2026-12-10T09:00:00.000Z" }), row({ uid: "yday", critical_at: "2026-12-09T09:00:00.000Z" })]);
+    const res = await onRequestGet(ctxFor(db));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/rss+xml; charset=utf-8");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    const xml = await res.text();
+    expect(xml).toContain("digest \u2014 2026-12-09");
+    expect(xml).toContain("yday");
+    expect(xml).not.toContain("today");
   });
 
-  it("digest cron without a key skips cleanly", async () => {
-    const { db, sqls } = fakeD1([row()]);
-    const { c, waits } = ctx();
-    await worker.scheduled(ctl("0 16 * * *"), env(db, { RESEND_API_KEY: undefined }), c);
-    await Promise.all(waits);
-    expect(sqls).toEqual([]);
-    expect(runIngestion).not.toHaveBeenCalled();
+  it("after 16:00Z the window is the one that ended today", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.UTC(2026, 11, 10, 16, 5));
+    const db = fakeD1([row({ uid: "today", critical_at: "2026-12-10T09:00:00.000Z" }), row({ uid: "yday", critical_at: "2026-12-09T09:00:00.000Z" })]);
+    const xml = await (await onRequestGet(ctxFor(db))).text();
+    expect(xml).toContain("digest \u2014 2026-12-10");
+    expect(xml).toContain("today");
+    expect(xml).not.toContain("yday");
   });
 
-  it("*/10 cron runs only ingestion", async () => {
-    const f = mockFetch();
-    const { db, sqls } = fakeD1([row()]);
-    const { c, waits } = ctx();
-    await worker.scheduled(ctl("*/10 * * * *"), env(db), c);
-    await Promise.all(waits);
-    expect(runIngestion).toHaveBeenCalledTimes(1);
-    expect(f).not.toHaveBeenCalled();
-    expect(sqls).toEqual([]);
-    vi.mocked(runIngestion).mockClear();
+  it("?date selects an explicit window", async () => {
+    const db = fakeD1([row({ uid: "today", critical_at: "2026-12-10T09:00:00.000Z" }), row({ uid: "yday", critical_at: "2026-12-09T09:00:00.000Z" })]);
+    const xml = await (await onRequestGet(ctxFor(db, "?date=2026-12-09"))).text();
+    expect(xml).toContain("digest \u2014 2026-12-09");
+    expect(xml).toContain("yday");
+    expect(xml).not.toContain("today");
+  });
+
+  it("empty window: 200 with a valid feed and no items", async () => {
+    const res = await onRequestGet(ctxFor(fakeD1([]), "?date=2020-01-01"));
+    expect(res.status).toBe(200);
+    const xml = await res.text();
+    expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+    expect(xml).not.toContain("<item>");
+  });
+
+  it("bad ?date gives 400", async () => {
+    for (const q of ["?date=nope", "?date=2026-02-30", "?date=", "?date=2026-12-10T00:00", "?date=2026-1-1"]) {
+      const res = await onRequestGet(ctxFor(fakeD1([]), q));
+      expect(res.status, q).toBe(400);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    }
   });
 });
 
@@ -547,7 +392,7 @@ describe.skipIf(!sqlite)("real SQL (node:sqlite)", () => {
     expect(criticalAt(raw, "B")).toBe("2026-12-10T11:00:00.000Z");
   });
 
-  it("deploy gap: a critical row with NULL critical_at (old Worker) keeps first_seen_at, so it is not re-sent later", async () => {
+  it("deploy gap: a critical row with NULL critical_at (old Worker) keeps first_seen_at, so it is not repeated later", async () => {
     const { d1, raw } = sqliteD1();
     // Row as written by the pre-0003 Worker after the migration ran: critical, critical_at NULL.
     raw.exec(`INSERT INTO items (uid, title, category, tier, tier_rank, primary_source, published_at, updated_at, first_seen_at, last_seen_at)
@@ -557,7 +402,7 @@ describe.skipIf(!sqlite)("real SQL (node:sqlite)", () => {
     // ... and the next new-code upsert must keep that date instead of "now".
     await upsert(d1, classified({ uid: "G", tier: "critical", title: "edited" }), true, "2026-12-11T09:00:00.000Z");
     expect(criticalAt(raw, "G")).toBe("2026-12-10T10:00:00.000Z");
-    expect((await loadDigestItems(d1, digestWindow(SCHED + 86_400_000))).total).toBe(0);
+    expect((await loadDigestItems(d1, latestCompletedWindow(SCHED + 86_400_000))).total).toBe(0);
     // A non-critical row with NULL critical_at still gets the escalation time.
     raw.exec(`INSERT INTO items (uid, title, category, tier, tier_rank, primary_source, published_at, updated_at, first_seen_at, last_seen_at)
               VALUES ('H2', 't', 'vulnerability', 'high', 4, 'nvd', 'p', 'u', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`);
@@ -576,9 +421,8 @@ describe.skipIf(!sqlite)("real SQL (node:sqlite)", () => {
     expect(criticalAt(raw, "H")).toBeNull();
   });
 
-  it("window query, ordering, total and once-per-day claim on real SQLite", async () => {
-    const f = mockFetch();
-    const { d1, raw } = sqliteD1();
+  it("window query, ordering and total on real SQLite", async () => {
+    const { d1 } = sqliteD1();
     await upsert(d1, classified({ uid: "in1", tier: "critical", cvssScore: 9.1 }), false, "2026-12-09T16:00:00.000Z");
     await upsert(d1, classified({ uid: "in2", tier: "critical", cvssScore: 7.0, exploited: true }), false, "2026-12-10T15:59:59.999Z");
     await upsert(d1, classified({ uid: "in3", tier: "critical", cvssScore: null }), false, "2026-12-10T12:00:00.000Z");
@@ -592,13 +436,5 @@ describe.skipIf(!sqlite)("real SQL (node:sqlite)", () => {
     const { items, total } = await loadDigestItems(d1, W, 3);
     expect(total).toBe(4);
     expect(items.map((i) => i.uid)).toEqual(["in2", "esc", "in1"]);
-
-    const e = env(d1);
-    const results = await Promise.all([runDigest(e, SCHED), runDigest(e, SCHED), runDigest(e, SCHED)]);
-    expect(results.filter((r) => r.status === "sent")).toHaveLength(1);
-    expect(f).toHaveBeenCalledTimes(1);
-    expect(sentBody(f).subject).toBe("OnlyBugs: 4 critical vulnerabilities — 2026-12-10");
-    const v = JSON.parse((raw.prepare("SELECT v FROM meta WHERE k = ?").get(DAY_KEY) as { v: string }).v);
-    expect(v).toMatchObject({ status: "sent", count: 4 });
   });
 });

@@ -1,4 +1,4 @@
--- Daily email digest (src/worker/digest.ts).
+-- Daily digest feed (functions/digest.xml.ts, src/shared/digest.ts).
 --
 -- critical_at = when the item FIRST became critical in OnlyBugs (OnlyBugs' own clock, not the feed's):
 --   * new item ingested as critical      -> its first_seen_at;

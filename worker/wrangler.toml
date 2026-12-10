@@ -6,9 +6,8 @@ compatibility_flags = ["nodejs_compat"]
 
 # "*/10 * * * *": ingestion every 10 minutes. Each run processes BATCH_SIZE due sources (rotation via
 # sources.next_run_at), so total load is independent of how many sources are configured.
-# "0 16 * * *": daily email digest only (16:00 UTC = 12:00 AST); see src/worker/digest.ts and README.
 [triggers]
-crons = ["*/10 * * * *", "0 16 * * *"]
+crons = ["*/10 * * * *"]
 
 [vars]
 # Free-plan sizing (10 ms CPU / invocation). On Workers Paid, raise these (e.g. BATCH_SIZE=25,
@@ -23,13 +22,8 @@ KEV_MAX_BYTES = "150000"
 EPSS_BATCH = "100"
 RETENTION_DAYS = "120"
 AGGREGATE_EVERY_MIN = "60"
-# Public site URL, used for links in Slack notifications and the email digest. Secret SLACK_WEBHOOK_URL: see README.
+# Public site URL, used for links in Slack notifications. Secret SLACK_WEBHOOK_URL: see README.
 SITE_URL = "https://onlybugs-d5g.pages.dev"
-# Daily email digest (Resend). Secret RESEND_API_KEY: see README; without it the digest is skipped.
-# DIGEST_TO may be a comma-separated list.
-DIGEST_TO = "lisvany.alonso@ntsprint.com"
-DIGEST_FROM = "onboarding@resend.dev"
-DIGEST_FROM_NAME = "OnlyBugs"
 
 [[d1_databases]]
 binding = "DB"
