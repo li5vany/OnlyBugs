@@ -5,9 +5,12 @@
 // Consecutive windows tile exactly, and critical_at is OnlyBugs' own clock, so an item appears in exactly
 // one window: never missed because a feed published it late, never repeated because a feed edited it.
 import { SOURCE_BY_ID } from "./sources";
+import { TECH_BY_ID, canonicalVendor } from "./taxonomy";
 import { TIER_RANK } from "./types";
 
 export const DIGEST_MAX_ITEMS = 100;
+/** primaryTech of items with no technology, vendor or product; always sorted last. */
+export const UNCLASSIFIED_TECH = "Sin clasificar";
 /** Hour (UTC) at which each digest window ends: 16:00Z = 12:00 AST. */
 export const WINDOW_END_HOUR_UTC = 16;
 const DAY_MS = 86_400_000;
@@ -23,6 +26,10 @@ export interface DigestItem {
   ransomware: boolean;
   vendor: string | null;
   products: string[];
+  /** Human labels of the affected technologies (deduped, unknown ids dropped). */
+  technologies: string[];
+  /** First technology label; else canonical vendor (+ first product); else "Sin clasificar". */
+  primaryTech: string;
   source: string;
   /** critical_at, or first_seen_at for critical rows written before migration 0003. */
   criticalAt: string;
@@ -46,6 +53,7 @@ interface DigestRow {
   ransomware: number;
   vendor: string | null;
   products: string;
+  technologies: string;
   primary_source: string;
   critical_at: string;
   total: number;
@@ -79,7 +87,7 @@ export function windowForDate(date: string): DigestWindow | null {
 
 // COALESCE(critical_at, first_seen_at) covers critical rows written by a Worker version older than
 // migration 0003 (deploy window between the migration and the new code).
-const ITEMS_SQL = `SELECT uid, title, url, cve_ids, cvss_score, epss, exploited, ransomware, vendor, products, primary_source,
+const ITEMS_SQL = `SELECT uid, title, url, cve_ids, cvss_score, epss, exploited, ransomware, vendor, products, technologies, primary_source,
        COALESCE(critical_at, first_seen_at) AS critical_at, COUNT(*) OVER () AS total
   FROM items
  WHERE tier_rank = ?3 AND tier = 'critical'
@@ -97,9 +105,31 @@ function jsonArr(s: string | null | undefined): string[] {
   }
 }
 
+/** Tech ids -> human labels, deduped, unknown ids dropped. */
+export function techLabels(ids: string[]): string[] {
+  const out: string[] = [];
+  for (const id of ids) {
+    const label = TECH_BY_ID.get(id)?.label;
+    if (label && !out.includes(label)) out.push(label);
+  }
+  return out;
+}
+
+/** First tech label; else canonical vendor (+ first product); else "Sin clasificar". */
+export function derivePrimaryTech(technologies: string[], vendor: string | null, products: string[]): string {
+  if (technologies.length) return technologies[0];
+  const v = canonicalVendor(vendor);
+  if (!v) return UNCLASSIFIED_TECH;
+  return products[0] ? `${v} ${products[0]}` : v;
+}
+
+/** Grouped by primaryTech (case-insensitive, "Sin clasificar" last); within a group: exploited, CVSS (nulls last), EPSS, uid. */
 export function sortDigestItems(items: DigestItem[]): DigestItem[] {
+  const unclassified = (i: DigestItem) => Number(i.primaryTech === UNCLASSIFIED_TECH);
   return [...items].sort(
     (a, b) =>
+      unclassified(a) - unclassified(b) ||
+      a.primaryTech.localeCompare(b.primaryTech, undefined, { sensitivity: "base" }) ||
       Number(b.exploited) - Number(a.exploited) ||
       (b.cvssScore ?? -1) - (a.cvssScore ?? -1) ||
       (b.epss ?? -1) - (a.epss ?? -1) ||
@@ -110,7 +140,10 @@ export function sortDigestItems(items: DigestItem[]): DigestItem[] {
 export async function loadDigestItems(db: D1Database, w: DigestWindow, limit = DIGEST_MAX_ITEMS): Promise<{ items: DigestItem[]; total: number }> {
   const { results } = await db.prepare(ITEMS_SQL).bind(w.startIso, w.endIso, TIER_RANK.critical, limit).all<DigestRow>();
   const rows = results ?? [];
-  const items = rows.map((r) => ({
+  const items: DigestItem[] = rows.map((r) => {
+    const technologies = techLabels(jsonArr(r.technologies));
+    const products = jsonArr(r.products);
+    return {
     uid: r.uid,
     title: r.title,
     url: r.url,
@@ -120,10 +153,13 @@ export async function loadDigestItems(db: D1Database, w: DigestWindow, limit = D
     exploited: r.exploited === 1,
     ransomware: r.ransomware === 1,
     vendor: r.vendor,
-    products: jsonArr(r.products),
+    products,
+    technologies,
+    primaryTech: derivePrimaryTech(technologies, r.vendor, products),
     source: SOURCE_BY_ID.get(r.primary_source)?.name ?? r.primary_source,
     criticalAt: r.critical_at,
-  }));
+    };
+  });
   return { items: sortDigestItems(items), total: rows.length ? Math.max(Number(rows[0].total) || 0, rows.length) : 0 };
 }
 
@@ -170,12 +206,14 @@ export function renderDigestRss(items: DigestItem[], w: DigestWindow, origin: st
   const rows = items.map((it) => {
     const badges = `${it.exploited ? "[EXPLOITED] " : ""}${it.ransomware ? "[RANSOMWARE] " : ""}`;
     const link = safeHttpUrl(it.url) ?? `${site}/?id=${encodeURIComponent(it.uid)}`;
+    const categories = (it.technologies.length ? it.technologies : [it.primaryTech]).map((t) => `<category>${xmlEsc(t)}</category>`).join("\n");
     return `<item>
 <title>${xmlEsc(`${badges}${it.title.replace(/\s+/g, " ").trim()}`)}</title>
 <link>${xmlEsc(link)}</link>
 <guid isPermaLink="false">${xmlEsc(it.uid)}</guid>
 <pubDate>${pubDate(it.criticalAt)}</pubDate>
-<description>${xmlEsc(describe(it))}</description>
+${categories}
+<description>${xmlEsc(`${it.primaryTech} | ${describe(it)}`)}</description>
 </item>`;
   });
   const fmt = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;

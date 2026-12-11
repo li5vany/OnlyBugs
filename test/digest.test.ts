@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { onRequestGet } from "../functions/digest.xml";
 import type { ClassifiedItem } from "../src/shared/classify";
-import { latestCompletedWindow, loadDigestItems, renderDigestRss, safeHttpUrl, windowForDate, type DigestItem } from "../src/shared/digest";
+import { derivePrimaryTech, latestCompletedWindow, loadDigestItems, renderDigestRss, safeHttpUrl, sortDigestItems, techLabels, windowForDate, type DigestItem } from "../src/shared/digest";
 import { upsertStmts } from "../src/worker/store";
 
 const SCHED = Date.UTC(2026, 11, 10, 16, 0, 3); // 2026-12-10 16:00:03Z = 12:00 AST
@@ -29,6 +29,7 @@ interface Row {
   ransomware: number;
   vendor: string | null;
   products: string;
+  technologies: string;
   primary_source: string;
   critical_at: string | null;
   first_seen_at: string;
@@ -47,6 +48,7 @@ function row(o: Partial<Row> = {}): Row {
     ransomware: 0,
     vendor: "Acme",
     products: '["Foo"]',
+    technologies: "[]",
     primary_source: "nvd",
     critical_at: "2026-12-10T09:00:00.000Z",
     first_seen_at: "2026-12-01T00:00:00.000Z",
@@ -169,6 +171,8 @@ function item(o: Partial<DigestItem> = {}): DigestItem {
     ransomware: false,
     vendor: "Acme",
     products: ["Foo"],
+    technologies: [],
+    primaryTech: "Acme Foo",
     source: "NVD",
     criticalAt: "2026-12-10T09:00:00.000Z",
     ...o,
@@ -183,7 +187,7 @@ describe("renderDigestRss", () => {
     expect(xml).toContain("<link>https://example.com/a</link>");
     expect(xml).toContain('<guid isPermaLink="false">CVE-2026-0001</guid>');
     expect(xml).toContain("<pubDate>Thu, 10 Dec 2026 09:00:00 GMT</pubDate>");
-    expect(xml).toContain("<description>CVE-2026-0001 | CVSS 9.8 | EPSS 45.7% | Acme / Foo | source: NVD</description>");
+    expect(xml).toContain("<description>Acme Foo | CVE-2026-0001 | CVSS 9.8 | EPSS 45.7% | Acme / Foo | source: NVD</description>");
     expect(xml).toContain("<title>OnlyBugs daily critical digest \u2014 2026-12-10</title>");
     expect(xml).toContain("2026-12-09 16:00 UTC to 2026-12-10 16:00 UTC");
   });
@@ -228,6 +232,75 @@ describe("renderDigestRss", () => {
     expect(xml).toContain('<rss version="2.0"');
     expect(xml).toContain("</channel>");
     expect(xml).not.toContain("<item>");
+  });
+});
+
+describe("technology grouping", () => {
+  it("maps tech ids to labels: deduped, unknown ids dropped", () => {
+    expect(techLabels(["siem", "nope", "email", "siem"])).toEqual(["SIEM / security tools", "Email servers & clients"]);
+    expect(techLabels(["nope"])).toEqual([]);
+  });
+
+  it("primaryTech fallback chain: tech label, vendor + first product, vendor, Sin clasificar", () => {
+    expect(derivePrimaryTech(["VoIP / UC"], "Acme", ["Foo"])).toBe("VoIP / UC");
+    expect(derivePrimaryTech([], "f5", ["BIG-IP APM"])).toBe("F5 BIG-IP APM");
+    expect(derivePrimaryTech([], "f5", [])).toBe("F5");
+    expect(derivePrimaryTech([], null, ["Foo"])).toBe("Sin clasificar");
+    expect(derivePrimaryTech([], "  ", [])).toBe("Sin clasificar");
+  });
+
+  it("loadDigestItems decodes technologies and primaryTech", async () => {
+    const db = fakeD1([
+      row({ uid: "t", technologies: '["email","nope","voip"]' }),
+      row({ uid: "v", technologies: "[]", vendor: "f5", products: '["BIG-IP APM"]' }),
+      row({ uid: "n", technologies: "not json", vendor: null, products: "[]" }),
+    ]);
+    const { items } = await loadDigestItems(db, W);
+    const by = Object.fromEntries(items.map((i) => [i.uid, i]));
+    expect(by.t.technologies).toEqual(["Email servers & clients", "VoIP / UC"]);
+    expect(by.t.primaryTech).toBe("Email servers & clients");
+    expect(by.v.technologies).toEqual([]);
+    expect(by.v.primaryTech).toBe("F5 BIG-IP APM");
+    expect(by.n.primaryTech).toBe("Sin clasificar");
+  });
+
+  it("groups by primaryTech (case-insensitive), Sin clasificar last, priority order within a group", () => {
+    const mk = (uid: string, primaryTech: string, o: Partial<DigestItem> = {}) => item({ uid, primaryTech, ...o });
+    const sorted = sortDigestItems([
+      mk("u1", "Sin clasificar", { exploited: true, cvssScore: 10 }),
+      mk("z1", "Zimbra"),
+      mk("b-low", "beta", { cvssScore: 5 }),
+      mk("b-null", "beta", { cvssScore: null }),
+      mk("b-hi", "Beta", { cvssScore: 9 }),
+      mk("b-exp", "beta", { cvssScore: 1, exploited: true }),
+      mk("a1", "Alpha"),
+      mk("b-epss", "beta", { cvssScore: 5, epss: 0.9 }),
+    ]);
+    expect(sorted.map((i) => i.uid)).toEqual(["a1", "b-exp", "b-hi", "b-epss", "b-low", "b-null", "z1", "u1"]);
+  });
+
+  it("the SQL cap is kept before grouping, and the feed comes out grouped", async () => {
+    const db = fakeD1([
+      row({ uid: "z", technologies: '["voip"]', cvss_score: 9.0 }),
+      row({ uid: "a", technologies: '["email"]', cvss_score: 9.5 }),
+      row({ uid: "n", technologies: "[]", vendor: null, products: "[]", cvss_score: 9.9 }),
+      row({ uid: "dropped", technologies: '["email"]', cvss_score: 1 }),
+    ]);
+    const { items } = await loadDigestItems(db, W, 3);
+    expect(items.map((i) => i.uid)).toEqual(["a", "z", "n"]);
+  });
+
+  it("renders one <category> per technology, or primaryTech when none, escaped; description prefixed", () => {
+    const xml = render([
+      item({ uid: "m", technologies: ["A & B", "<C>"], primaryTech: "A & B" }),
+      item({ uid: "s", technologies: [], primaryTech: "Sin clasificar", vendor: null, products: [] }),
+    ]);
+    expect(xml).toContain("<category>A &amp; B</category>\n<category>&lt;C&gt;</category>");
+    expect(xml).not.toContain("<category><C>");
+    expect(xml).toContain("<description>A &amp; B | CVE-2026-0001");
+    expect(xml.match(/<category>/g)).toHaveLength(3);
+    expect(xml).toContain("<category>Sin clasificar</category>");
+    expect(xml).toContain("<description>Sin clasificar | CVE-2026-0001");
   });
 });
 
