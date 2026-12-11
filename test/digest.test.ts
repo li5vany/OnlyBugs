@@ -241,12 +241,12 @@ describe("technology grouping", () => {
     expect(techLabels(["nope"])).toEqual([]);
   });
 
-  it("primaryTech fallback chain: tech label, vendor + first product, vendor, Sin clasificar", () => {
+  it("primaryTech fallback chain: tech label, vendor + first product, vendor, Unclassified", () => {
     expect(derivePrimaryTech(["VoIP / UC"], "Acme", ["Foo"])).toBe("VoIP / UC");
     expect(derivePrimaryTech([], "f5", ["BIG-IP APM"])).toBe("F5 BIG-IP APM");
     expect(derivePrimaryTech([], "f5", [])).toBe("F5");
-    expect(derivePrimaryTech([], null, ["Foo"])).toBe("Sin clasificar");
-    expect(derivePrimaryTech([], "  ", [])).toBe("Sin clasificar");
+    expect(derivePrimaryTech([], null, ["Foo"])).toBe("Unclassified");
+    expect(derivePrimaryTech([], "  ", [])).toBe("Unclassified");
   });
 
   it("loadDigestItems decodes technologies and primaryTech", async () => {
@@ -261,13 +261,13 @@ describe("technology grouping", () => {
     expect(by.t.primaryTech).toBe("Email servers & clients");
     expect(by.v.technologies).toEqual([]);
     expect(by.v.primaryTech).toBe("F5 BIG-IP APM");
-    expect(by.n.primaryTech).toBe("Sin clasificar");
+    expect(by.n.primaryTech).toBe("Unclassified");
   });
 
-  it("groups by primaryTech (case-insensitive), Sin clasificar last, priority order within a group", () => {
+  it("groups by primaryTech (case-insensitive), Unclassified last, priority order within a group", () => {
     const mk = (uid: string, primaryTech: string, o: Partial<DigestItem> = {}) => item({ uid, primaryTech, ...o });
     const sorted = sortDigestItems([
-      mk("u1", "Sin clasificar", { exploited: true, cvssScore: 10 }),
+      mk("u1", "Unclassified", { exploited: true, cvssScore: 10 }),
       mk("z1", "Zimbra"),
       mk("b-low", "beta", { cvssScore: 5 }),
       mk("b-null", "beta", { cvssScore: null }),
@@ -293,14 +293,14 @@ describe("technology grouping", () => {
   it("renders one <category> per technology, or primaryTech when none, escaped; description prefixed", () => {
     const xml = render([
       item({ uid: "m", technologies: ["A & B", "<C>"], primaryTech: "A & B" }),
-      item({ uid: "s", technologies: [], primaryTech: "Sin clasificar", vendor: null, products: [] }),
+      item({ uid: "s", technologies: [], primaryTech: "Unclassified", vendor: null, products: [] }),
     ]);
     expect(xml).toContain("<category>A &amp; B</category>\n<category>&lt;C&gt;</category>");
     expect(xml).not.toContain("<category><C>");
     expect(xml).toContain("<description>A &amp; B | CVE-2026-0001");
     expect(xml.match(/<category>/g)).toHaveLength(3);
-    expect(xml).toContain("<category>Sin clasificar</category>");
-    expect(xml).toContain("<description>Sin clasificar | CVE-2026-0001");
+    expect(xml).toContain("<category>Unclassified</category>");
+    expect(xml).toContain("<description>Unclassified | CVE-2026-0001");
   });
 });
 

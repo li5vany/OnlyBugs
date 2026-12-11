@@ -10,7 +10,7 @@ import { TIER_RANK } from "./types";
 
 export const DIGEST_MAX_ITEMS = 100;
 /** primaryTech of items with no technology, vendor or product; always sorted last. */
-export const UNCLASSIFIED_TECH = "Sin clasificar";
+export const UNCLASSIFIED_TECH = "Unclassified";
 /** Hour (UTC) at which each digest window ends: 16:00Z = 12:00 AST. */
 export const WINDOW_END_HOUR_UTC = 16;
 const DAY_MS = 86_400_000;
@@ -28,7 +28,7 @@ export interface DigestItem {
   products: string[];
   /** Human labels of the affected technologies (deduped, unknown ids dropped). */
   technologies: string[];
-  /** First technology label; else canonical vendor (+ first product); else "Sin clasificar". */
+  /** First technology label; else canonical vendor (+ first product); else "Unclassified". */
   primaryTech: string;
   source: string;
   /** critical_at, or first_seen_at for critical rows written before migration 0003. */
@@ -115,7 +115,7 @@ export function techLabels(ids: string[]): string[] {
   return out;
 }
 
-/** First tech label; else canonical vendor (+ first product); else "Sin clasificar". */
+/** First tech label; else canonical vendor (+ first product); else "Unclassified". */
 export function derivePrimaryTech(technologies: string[], vendor: string | null, products: string[]): string {
   if (technologies.length) return technologies[0];
   const v = canonicalVendor(vendor);
@@ -123,7 +123,7 @@ export function derivePrimaryTech(technologies: string[], vendor: string | null,
   return products[0] ? `${v} ${products[0]}` : v;
 }
 
-/** Grouped by primaryTech (case-insensitive, "Sin clasificar" last); within a group: exploited, CVSS (nulls last), EPSS, uid. */
+/** Grouped by primaryTech (case-insensitive, "Unclassified" last); within a group: exploited, CVSS (nulls last), EPSS, uid. */
 export function sortDigestItems(items: DigestItem[]): DigestItem[] {
   const unclassified = (i: DigestItem) => Number(i.primaryTech === UNCLASSIFIED_TECH);
   return [...items].sort(
